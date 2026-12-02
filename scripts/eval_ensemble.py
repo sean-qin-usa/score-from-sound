@@ -45,7 +45,10 @@ def line_up(score, audio, transpose="auto", how="notes"):
     """Read a score and stretch it onto a recording.
 
     Returns (parts at the recording's pitch, warp from score time to recording time, the notes
-    the built-in detector heard, the recording, a dict describing what was done)."""
+    the built-in detector heard, the recording, a dict describing what was done). The dict's
+    "placed" entry holds the score's notes on the recording's clock, [(part, [(start, end,
+    pitch, score start)])]; use it and not the warp, because a player who takes a repeat the
+    score file does not write out plays those notes twice, and then no single warp exists."""
     parts = eval_score.read_score(score)
     y = amt.load_mono(audio)
     heard = amt.poly_notes(audio, fmin=60.0, fmax=4200.0, min_ms=58)
@@ -58,11 +61,28 @@ def line_up(score, audio, transpose="auto", how="notes"):
         info = {"score_moved_by_semitones": shift, "pitch_match_at_that_shift_and_next_best": None}
     parts = [(name, [(s0, e0, p0 + shift) for s0, e0, p0 in notes]) for name, notes in parts]
     everything = [n for _, notes in parts for n in notes]
+    layout = []
     if how == "notes":
-        warp, _ = eval_score.align_to_notes(everything, triples, len(y) / amt.SR)
+        layout, _ = eval_score.layout_with_repeats(everything, triples)
+        layout = [seg for seg in layout if seg[3] - seg[2] >= 4.0]
+    if len(layout) > 1:  # repeats or cuts: each stretch played straight through is lined up on its own
+
+        def warp(t):
+            raise RuntimeError("the recording repeats or skips parts of the score: use the placed notes")
+
+        placed, stretches = eval_score.place_score(parts, triples, layout)
+        info["stretches_score_to_recording"] = stretches
     else:
-        warp, _ = eval_score.align(everything, y, onset_w=1.0, smooth=9)
-    info.update(aligned_by=how, recording_seconds=round(len(y) / amt.SR, 1))
+        if how == "notes":
+            warp, _ = eval_score.align_to_notes(everything, triples, len(y) / amt.SR)
+        else:
+            warp, _ = eval_score.align(everything, y, onset_w=1.0, smooth=9)
+        placed = [(name, sorted((float(warp(s0)), float(warp(e0)), p0, s0) for s0, e0, p0 in notes)) for name, notes in parts]
+    if how == "notes":
+        placed, moves = eval_score.settle_parts(placed, triples)
+        if moves:
+            info["parts_moved_against_the_others"] = moves
+    info.update(aligned_by=how, recording_seconds=round(len(y) / amt.SR, 1), placed=placed)
     return parts, warp, heard, y, info
 
 
@@ -80,13 +100,14 @@ def main():
 
     # the built-in detector is independent of the transcription being judged
     parts, warp, _, y, info = line_up(args.score, args.audio, args.transpose, args.align)
+    placed = info.pop("placed")
     names = [n for n, _ in parts]
     floors = [duet.note_number(x) + info["score_moved_by_semitones"] for x in args.floors.split(",")]
     det, other, labels = duet.notes_from_midi(args.notes, args.family)
     eval_urmp.TOL = args.tol
 
     def truth(shift=0.0, which=None):
-        rows = [dict(start=float(warp(s)) + shift, end=float(warp(e)) + shift, pitch=p, player=i) for i, (_, notes) in enumerate(parts) if which is None or i == which for s, e, p in notes]
+        rows = [dict(start=s + shift, end=e + shift, pitch=p, player=i) for i, (_, notes) in enumerate(placed) if which is None or i == which for s, e, p, _ in notes]
         return sorted(rows, key=lambda g: g["start"])
 
     t = truth()
@@ -100,7 +121,7 @@ def main():
         "found": len(m) / len(t),
         "found_by_chance": chance,
         "transcribed_notes_in_score": len(m) / max(len(det), 1),
-        "found_per_part": {names[i]: len(eval_urmp.match(truth(which=i), det)) / max(len(parts[i][1]), 1) for i in range(len(parts))},
+        "found_per_part": {names[i]: len(eval_urmp.match(truth(which=i), det)) / max(len(placed[i][1]), 1) for i in range(len(parts))},
         "notes_given_to_other_instruments": len(other),
     }
     who = {id(det[e]): t[r]["player"] for r, e in m}

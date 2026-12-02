@@ -185,6 +185,176 @@ def align_to_notes(score_notes, heard_notes, length_sec, sr=amt.SR, smooth=5):
     return warp, cost
 
 
+def _coarse_roll(notes, n_frames, frame, lo=28, hi=104):
+    """Frames x pitches picture for finding the large-scale layout: which pitches sound in each
+    frame, with extra weight where a note starts."""
+    R = np.zeros((hi - lo, n_frames), dtype=np.float32)
+    for s0, e0, p0 in notes:
+        if lo <= p0 < hi:
+            a = min(int(s0 / frame), n_frames - 1)
+            b = min(max(int(np.ceil(e0 / frame)), a + 1), n_frames)
+            R[p0 - lo, a:b] += 0.5
+            R[p0 - lo, a] += 1.0
+    R += 1e-3
+    return R / np.linalg.norm(R, axis=0, keepdims=True)
+
+
+def layout_with_repeats(score_notes, heard_notes, frame=0.2, jump_cost=25.0, skip_cost=35.0, tempo_ratios=(1.0, 0.8, 0.65, 0.5, 1.25)):
+    """Which stretch of the score each stretch of the recording plays, when the player may take
+    repeats the score file does not write out, or skip ones it does.
+
+    The score is followed through the recording as in an ordinary alignment, except that at any
+    moment the player may jump to any other place in the score. A jump costs as much as
+    `jump_cost` frames of complete mismatch, so it is taken only where what follows fits far
+    better somewhere else: a repeated section saves hundreds of frames, a wrong note never
+    pays for a jump. Jumping ahead costs more (`skip_cost`), because going back is what a
+    repeat sign asks for while leaving music out is rare. The two costs rest on two pieces that
+    pull opposite ways: with equal costs a noisy live quartet recording was fitted by replaying
+    its exposition in place of the reprise, and with a skip cost of 50 a theme's return before
+    the coda of a set of variations (back to the start, then ahead to the coda) was missed.
+    Returns a list of (score start, score end, recording start, recording end)
+    in seconds, one per stretch played straight through, and the mean cost per frame."""
+    t0 = min(s for s, _, _ in heard_notes)
+    t1 = max(e for _, e, _ in heard_notes)
+    heard = [(s - t0, e - t0, p) for s, e, p in heard_notes]
+    score_end = max(e for _, e, _ in score_notes)
+    M = int((t1 - t0) / frame) + 1
+    A = _coarse_roll(heard, M, frame)
+    best = None
+    for ratio in tempo_ratios:
+        scale = ratio * (t1 - t0) / score_end
+        N = int(score_end * scale / frame) + 1
+        S = _coarse_roll([(s * scale, e * scale, p) for s, e, p in score_notes], N, frame)
+        C = 1.0 - S.T @ A  # N x M, 0 = same pitches, 1 = nothing in common
+        D = np.full((N, M), np.inf, dtype=np.float32)
+        how = np.zeros((N, M), dtype=np.int8)
+        came = np.zeros(M, dtype=np.int32)
+        D[0, 0] = C[0, 0]
+        for j in range(1, M):
+            prev = D[:, j - 1]
+            cand = np.full((4, N), np.inf, dtype=np.float32)
+            cand[0, 1:] = prev[:-1]  # score and recording both move one frame
+            cand[1, 2:] = prev[:-2]  # the score moves two (played faster)
+            if j >= 2:
+                cand[2, 1:] = D[:-1, j - 2] + C[1:, j - 1]  # the recording moves two (played slower)
+            k = int(np.argmin(prev))
+            came[j] = k
+            cand[3, :] = prev[k] + skip_cost  # a jump from the best place so far: ahead (music left out)
+            cand[3, : k + 1] = prev[k] + jump_cost  # or back (a repeat)
+            choice = np.argmin(cand, axis=0)
+            how[:, j] = choice
+            D[:, j] = C[:, j] + cand[choice, np.arange(N)]
+        i = int(np.argmin(D[:, M - 1]))
+        cost = float(D[i, M - 1]) / M
+        if best is None or cost < best[0]:
+            path, j = [], M - 1
+            while j > 0:
+                path.append((i, j))
+                h = how[i, j]
+                if h == 0:
+                    i, j = i - 1, j - 1
+                elif h == 1:
+                    i, j = i - 2, j - 1
+                elif h == 2:
+                    i, j = i - 1, j - 2
+                else:
+                    path.append(None)  # a jump happened before this frame
+                    i, j = came[j], j - 1
+            path.append((i, 0))
+            best = (cost, path[::-1], scale)
+    cost, path, scale = best
+    runs, run = [], []
+    for step in path:
+        if step is None:
+            runs.append(run)
+            run = []
+        else:
+            run.append(step)
+    runs.append(run)
+    out = []
+    for run in runs:
+        if len(run) >= 2:
+            out.append((run[0][0] * frame / scale, (run[-1][0] + 1) * frame / scale, t0 + run[0][1] * frame, t0 + (run[-1][1] + 1) * frame))
+    return out, cost
+
+
+def place_score(parts, heard_notes, layout=None, min_stretch=4.0):
+    """Put a score's notes on the recording's clock, following repeats and cuts.
+
+    The layout comes from layout_with_repeats; inside each stretch played straight through
+    the notes are lined up as usual (align_to_notes). Returns ([(part name, [(start, end,
+    pitch, score start)])], layout) with times in the recording's seconds; a note played
+    twice appears twice."""
+    everything = [n for _, notes in parts for n in notes]
+    if layout is None:
+        layout, _ = layout_with_repeats(everything, heard_notes)
+    layout = [seg for seg in layout if seg[3] - seg[2] >= min_stretch]
+    placed = [(name, []) for name, _ in parts]
+    for s_lo, s_hi, a_lo, a_hi in layout:
+        inside = [(s - s_lo, e - s_lo, p) for s, e, p in everything if s_lo - 1e-6 <= s < s_hi]
+        heard = [(s - a_lo, e - a_lo, p) for s, e, p in heard_notes if a_lo - 0.5 <= s < a_hi + 0.5]
+        heard = [(max(s, 0.0), e, p) for s, e, p in heard if e > 0]
+        if len(inside) < 4 or len(heard) < 4:
+            continue
+        warp, _ = align_to_notes(inside, heard, a_hi - a_lo)
+        for (name, notes), (_, out) in zip(parts, placed):
+            for s, e, p in notes:
+                if s_lo - 1e-6 <= s < s_hi:
+                    out.append((float(warp(s - s_lo)) + a_lo, float(warp(min(e, s_hi) - s_lo)) + a_lo, p, s))
+    for _, out in placed:
+        out.sort()
+    return placed, [[round(x, 1) for x in seg] for seg in layout]
+
+
+def settle_parts(placed, heard_notes, window=20.0, reach=1.0, step=0.02, tol=0.08):
+    """Let each part of the score slide a little against the others.
+
+    A score file's parts can be out of step with one another by a fraction of a beat for a
+    whole section (grace notes written in one staff and not the others do this in files made
+    by LilyPond), while the alignment places the score as a whole. So each part is checked on
+    its own, `window` seconds at a time: if moving it by up to `reach` seconds makes clearly
+    more of its notes coincide with notes heard in the recording, it is moved. "Clearly" is at
+    least a quarter more notes and at least five more, so a part that already fits stays put.
+    The heard notes come from the built-in detector, not from the transcription being judged.
+    Returns (placed with corrected times, list of the moves made)."""
+    by_pitch = {}
+    for s0, _, p0 in heard_notes:
+        by_pitch.setdefault(p0, []).append(s0)
+    by_pitch = {p0: np.sort(np.array(v)) for p0, v in by_pitch.items()}
+    shifts = np.arange(-reach, reach + step / 2, step)
+    out, moves = [], []
+    for name, notes in placed:
+        if not notes:
+            out.append((name, notes))
+            continue
+        starts = np.array([n[0] for n in notes])
+        delta = np.zeros(len(notes))
+        t0, t1 = starts.min(), starts.max()
+        edges = np.arange(t0, t1 + window, window)
+        for lo, hi in zip(edges[:-1], edges[1:]):
+            idx = np.flatnonzero((starts >= lo) & (starts < hi))
+            if len(idx) < 12:
+                continue
+            counts = np.zeros(len(shifts), int)
+            for i in idx:
+                h = by_pitch.get(notes[i][2])
+                if h is None:
+                    continue
+                near = h[(h > starts[i] - reach - tol) & (h < starts[i] + reach + tol)] - starts[i]
+                if len(near):
+                    counts += (np.abs(near[None, :] - shifts[:, None]) <= tol).any(axis=1)
+            zero = counts[len(shifts) // 2]
+            best = int(np.argmax(counts))
+            if counts[best] >= 1.25 * zero and counts[best] - zero >= 5:
+                top = np.flatnonzero(counts >= counts[best] - 1)  # the middle of the plateau
+                top = top[np.abs(top - best) <= int(2 * tol / step)]
+                d = float(shifts[int(round(top.mean()))])
+                delta[idx] = d
+                moves.append({"part": name, "from_sec": round(float(lo), 1), "to_sec": round(float(hi), 1), "moved_by_sec": round(d, 2), "notes_coinciding_before": int(zero), "after": int(counts[best]), "of": int(len(idx))})
+        out.append((name, sorted((n[0] + d, n[1] + d, n[2], n[3]) for n, d in zip(notes, delta))))
+    return out, moves
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("score")

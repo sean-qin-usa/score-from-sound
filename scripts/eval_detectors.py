@@ -43,7 +43,7 @@ def main():
     args = ap.parse_args()
 
     parts, warp, heard, y, info = eval_ensemble.line_up(args.score, args.audio, args.transpose)
-    judged = [(name, notes) for name, notes in parts if args.score_parts.lower() in name.lower()]
+    judged = [(name, notes) for name, notes in info.pop("placed") if args.score_parts.lower() in name.lower()]
     if args.family == "all":
         a, b, labels = duet.notes_from_midi(args.model_notes, "strings")
         model = sorted(a + b, key=lambda n: n.start)
@@ -56,7 +56,7 @@ def main():
     eval_urmp.TOL = args.tol
 
     def truth(shift=0.0):
-        rows = [dict(start=float(warp(s)) + shift, end=float(warp(e)) + shift, pitch=p) for _, notes in judged for s, e, p in notes]
+        rows = [dict(start=s + shift, end=e + shift, pitch=p) for _, notes in judged for s, e, p, _ in notes]
         return sorted(rows, key=lambda g: g["start"])
 
     t = truth()

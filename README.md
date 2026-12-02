@@ -51,9 +51,9 @@ The benchmark above is studio audio that the instrument-aware model was trained 
 |---|---|---|---|---|---|
 | Bach, Prelude in C, BWV 846 (piano) | **98%** | 88% | **95%** | 60% | one player |
 | Mozart, quartet K. 458, Adagio | **90%** | 75% | 78% | 76% | 83% of four |
-| Joplin, Maple Leaf Rag (piano) | **91%** | 80% | **83%** | 72% | one player |
+| Joplin, Maple Leaf Rag (piano) | **97%** | 85% | **98%** | 85% | one player |
 | Telemann, canonic sonata no. 1, Vivace (two violins) | 81% | **83%** | 76% | **82%** | 80% with the canon rule, 50% without |
-| Beethoven, quartet Op. 18 No. 1, Adagio (live) | 50% | 42% | 42% | 44% | 71% of four |
+| Beethoven, quartet Op. 18 No. 1, Adagio (live) | 50% | 43% | 43% | 44% | 71% of four |
 | Bach, chorale from the motet BWV 227 (choir; one pass of the model) | 43% | 53% | 42% | 40% | 78 to 85% of four |
 
 Between 6% and 32% of notes would count as found by coincidence, most on the rag, whose sections repeat. Three things stand out. The instrument-aware model is not uniformly better: on two violins alone the plain detector with the held-note check matches or beats it. A live quartet in a slow movement is far harder than a studio one, and even ignoring fine timing only 68% of its pitches turn up in the right five-second stretch, against 89% for the Mozart. And voices are the weakest case of all: the model hears a choir mostly as strings and finds two notes in five, the plain detector finds the sopranos (81%) and loses the tenors (32%).
@@ -69,15 +69,35 @@ The plain detector and the instrument-aware model are different networks trained
 | Mozart quartet | **95%** | 73% | 46% | 64% | 95% |
 | Bach prelude (piano) | 95% | 93% | 11% | 85% | 98% |
 | Telemann (two violins) | **91%** | 59% | 70% | 71% | 91% |
-| Joplin rag (piano) | 84% | 86% | 45% | 78% | 92% |
+| Joplin rag (piano) | 99% | 96% | 49% | 82% | 98% |
 | Bach chorale (choir) | **72%** | 38% | 38% | 13% | 71% |
-| Beethoven quartet (live) | 58% | 36% | 31% | 30% | 57% |
+| Beethoven quartet (live) | 59% | 37% | 31% | 30% | 58% |
 
 Agreement is the best single sign that a note is real on every one of the six, by 21 to 34 points over either source alone wherever strings or voices are involved, and it asks nothing about the instruments. On a piano the model needs no help: what only the plain detector wrote there is mostly overtones. `duet.py --cross-check` puts this to use. Notes only one source wrote are kept and coloured blue in the score, so the page shows which notes to check by ear. When the model hears one family almost alone (nine notes in ten), the notes only the plain detector wrote are added as well, since nothing else is playing that they could belong to; on the Telemann duet that lifts the notes found from 81% to 87%, with the doubtful 38% marked. With a piano in the room the plain detector's extra notes cannot be told from piano notes (8% of them are violin notes on the piece with piano), so there the rule only marks. Counting a note as agreed when the other source merely has that pitch sounding was tried and dropped: it mostly confirms the extra pieces of a held note that one source wrote in fragments.
 
 The score is laid over the stretch of the recording where something is heard, from the first note to the end of the last, not over the whole file. Pinning the score's first note to the file's first second had shifted every opening that starts with silence (0.8 s on the piece with piano, where the first seconds of piano then looked missing), and correcting it raised the notes found on all eight recordings with a score, most on the rag (84% to 91%) and the prelude (93% to 97%); the right-player figures above were measured before this correction.
 
 Lining the score up by individual notes instead of by harmony cut the typical timing error on the benchmark from 47 ms to 27 ms, and slow movements needed the score stretched to the recording's length first, since the alignment cannot bend the tempo by more than a factor of two.
+
+## Violin sonatas: who plays what
+
+A violin sonata asks two questions at once: is each note heard, and is it given to the right instrument and, for the piano, the right hand? Seven movements were scored against published scores from the Mutopia Project, whose files keep the violin, the right hand and the left hand as separate parts (`scripts/join_scores.py` builds the answer key, `scripts/eval_parts.py` scores it). The recordings are commercial ones fetched from YouTube: Perlman and Barenboim, Hahn and Zhu, Perlman and Ashkenazy, Laredo and Gould.
+
+| Movement | Violin found | Right hand found | Left hand found | Strings track: notes that are violin notes | Piano track: notes that are piano notes |
+|---|---|---|---|---|---|
+| Mozart K. 379, Adagio – Allegro | 90% | 84% | 86% | 80% | 72% |
+| Mozart K. 379, theme and variations | 78% | 94% | 87% | 82% | 88% |
+| Beethoven Op. 30 No. 2, first movement | 90% | 93% | 96% | 87% | 86% |
+| Beethoven Op. 47 "Kreutzer", first movement | 84% | 89% | 91% | 75% | 84% |
+| Bach BWV 1017, Siciliano (on piano) | 91% | 94% | 95% | 75% | 95% |
+| Bach BWV 1017, second movement | 99% | 98% | 98% | 89% | 84% |
+| Bach BWV 1017, fourth movement | 98% | 99% | 98% | 96% | 96% |
+
+Between 5% and 24% would count as found by coincidence. The Beethoven sonatas, and probably the Bach, are among the pieces the instrument-aware model was trained on (in other recordings), so the Mozart is the fair test. Notes are almost never given to the wrong instrument: 1 to 3% of violin notes land on the piano track, 6% in the variations where the violin accompanies. By register the violin is found 78% of the time on its lowest string, 88 to 93% in the middle and 75% from C6 up, and up there most of the shortfall is fast passagework a fraction of a second off the key, not notes written in the wrong octave (2.6%).
+
+Two things about answer keys had to be put right before these numbers meant anything, and both are now part of every comparison with a score. Players take repeats that a score file does not write out, and leave out ones it does: the alignment may now jump within the score (`layout_with_repeats` in `scripts/eval_score.py`), at a price high enough that only a whole section played again, or left out, pays for it. That found the variations' repeats and the theme's return before the coda, the exposition repeat that the Kreutzer recording omits, and a mistake in an earlier answer key: the rag's first strain is played twice and the score file had it once, which had cost it six points of recall and fifteen of precision. And the parts of a score file can be out of step with each other: in the Mozart variations the violin part of the file runs a third to two thirds of a second late against the piano for four of the variations, and the transcription was being marked wrong for being right. Each part is now allowed to slide by up to a second against the others, twenty seconds at a time, when that makes clearly more of its notes coincide with notes heard by the built-in detector (`settle_parts`); it moved the violin in the variations (62% found became 78%) and nothing in the other six movements.
+
+In the written score the piano part is divided between the hands by a split that follows the widest gap between the notes sounding together, lets each hand span about a ninth, and moves only when that pays (`split_hands` in `scripts/duet.py`). Against the right- and left-hand staves it placed 88.9% of piano notes in the right hand against 87.2% for a fixed split at middle C, better on five movements and worse on two.
 
 ## Beats and bar lines
 
@@ -171,6 +191,7 @@ The duet tool also asks a question that does not depend on pitch movement: which
 - `scripts/run_beats.py` runs the Beat This! beat and bar tracker.
 - `scripts/eval_urmp.py`, `scripts/eval_score.py` and `scripts/eval_ensemble.py` are the checkers: against the benchmark's annotations, against a score read from pages, and against a machine-readable score for any number of players.
 - `scripts/eval_detectors.py` gives recall and precision for both note sources on one recording, and for the notes they agree and disagree on.
+- `scripts/eval_parts.py` scores a transcription instrument by instrument and by register against a score with named parts, and `scripts/join_scores.py` builds such a score from published files.
 - `scripts/run_vocal.py` runs two published models for unaccompanied vocal ensembles (Cuesta, McFee and Gómez, 2020; Cuesta and Gómez, 2022; both MIT) from their own repositories under `tools/`, in a separate environment (`.venv_vocal`). On the chorale above it found 80% of the notes with 62% of what it wrote in the score, against 41 to 52% and 40% for the two note sources used elsewhere here. It is a first test on one recording and is not wired into the other tools.
 - `scripts/build_score_dataset.sh`, `scripts/helper_barlines.py`, `scripts/omr_stitch.py` and `scripts/align_dataset.py` are the sheet-music path.
 - `scripts/tone_experiment.py` is the tone experiment behind the second opinion, `scripts/rearticulation_experiment.py` the one behind the held-note check, and `scripts/instrument_experiment.py` an attempt to tell struck notes from bowed ones that did not work well enough to use (69% against 59% for guessing).
