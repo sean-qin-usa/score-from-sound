@@ -2,17 +2,21 @@
 
 What separates a playable score from a list of notes is decided here, each by a stated rule:
 
-  beats and bars   from a person's taps (scripts/tap_along.html), used as tapped; or from a
-                   beat tracker's marks (scripts/run_beats.py), made into a
-                   steady pulse and grouped into beats and bars (steady_pulse, metre); else
-                   from the plain beat finder with four beats to the bar
-  how beats divide in two or in three: whichever the notes' own starts fit (three only when
-                   they fit sixths of a beat clearly better than quarters; the piece is then
-                   written in 6/8, 9/8 or 12/8 with the beat as a dotted quarter)
+  beats and bars   from a person's taps (scripts/tap_along.html), used as tapped, every bar
+                   tap a bar line; or from a beat tracker's marks (scripts/run_beats.py), made
+                   into a steady pulse, grouped into beats and bars (steady_pulse, metre) with
+                   bar lines that follow the tracker's first-beats (follow_bars); else from the
+                   plain beat finder with four beats to the bar
+  how beats divide in two or in three, and which note values each bar needs: the grid under
+                   which the bar's note starts are least surprising (grids_by_bar). A piece
+                   whose beat divides in three is written in 6/8, 9/8 or 12/8 with the beat as
+                   a dotted quarter; a bar of triplets in a piece that divides in two is
+                   written as triplets
   one line         in a part for one melodic instrument a note ends where the next begins;
                    two notes are a double stop only if they start together
-  rests            a gap shorter than half a beat is not a rest: the note is held through it
-  note values      eighths, or sixteenths when a quarter of the note starts fall between eighths
+  rests            a gap shorter than half a beat is not a rest: the note is held through it.
+                   (Four other rules, by seconds and by the share of the time to the next
+                   note, wrote 68% of note values as printed, as this one does.)
   key signatures   chosen per section (amt.key_by_section) and every note spelled in its key; a
                    change must save four seconds of out-of-key music. On six pieces with known
                    keys that found every main key, a set of variations' minor variation and
@@ -21,13 +25,14 @@ What separates a playable score from a list of notes is decided here, each by a 
                    that an editor would leave to accidentals
   the keyboard     divided between the hands by duet.split_hands, one layer per hand
 
-Rhythm is the weakest of these: where the beat tracker loses the beat, bar lines and note
-values are wrong even though the pitches are right. The clean score has no marks; the marked
-copy colours the notes the checks doubt.
+scripts/eval_rhythm.py checks the result against printed scores. With the beats right, 80%
+of notes stand where the print has them (96 to 99% on four movements, 60 to 80% in fast or
+free ones); with a tracker's beats the spacing of the notes is as good and the bar lines are
+the weak part. The clean score has no marks; the marked copy colours the notes the checks doubt.
 
-usage (as a module): score.write(path, parts, beats, downbeats, ...)
+usage (as a module): score.write(path, parts, beats, downbeats, ...); score.plan(...) returns the
+same decisions without engraving them
 """
-import math
 import sys
 from pathlib import Path
 
@@ -46,7 +51,8 @@ def steady_pulse(beats):
     That pulse is the longest period of which nearly all gaps are a multiple (within 15%);
     it is followed through the piece as the tempo drifts (a running median over nine gaps),
     and every gap of two or more pulses is filled in evenly. A mark closer than 60% of a pulse
-    to the one before is dropped. Returns (pulse times, the pulse period found, marks added)."""
+    to the one before is dropped. Returns (pulse times, the pulse period found, marks added,
+    which pulses were the tracker's own marks)."""
     beats = np.asarray(beats, float)
     gaps = np.diff(beats)
     periods = np.geomspace(0.18, 1.6, 120)
@@ -73,21 +79,58 @@ def steady_pulse(beats):
     for b, g, c in zip(beats[:-1], gaps, counts):
         out += [b + g * k / c for k in range(c)]
     out.append(beats[-1])
-    return np.array(out), period, int(counts.sum() - len(counts))
+    return np.array(out), period, int(counts.sum() - len(counts)), np.r_[0, np.cumsum(counts)]
+
+
+def follow_bars(n_beats, first_beats, per_bar, change_cost=4.0):
+    """Bar lines that follow a tracker's first-beats-of-the-bar through the piece.
+
+    Counting `per_bar` beats from one starting point fails as soon as the pulse gains or
+    loses a single beat: every bar line after it is wrong (on one sonata movement the bars
+    slipped by one beat five times, and a quarter of the notes stood on the right beat of the
+    bar). So the bars may shift: at every beat the bar lines are in one of `per_bar` positions,
+    a first-beat mark that is not on a bar line costs 1, and moving the bar lines costs
+    `change_cost`, so they move only when four marks in a row say so. Where they move there is
+    one bar of another length. Returns the indices of the beats that begin a bar."""
+    marked = np.zeros(n_beats, bool)
+    marked[np.asarray(first_beats, int)] = True
+    cost = np.zeros((n_beats, per_bar))
+    back = np.zeros((n_beats, per_bar), int)
+    for i in range(n_beats):
+        here = np.array([float(marked[i] and i % per_bar != ph) for ph in range(per_bar)])
+        if i == 0:
+            cost[i] = here
+            continue
+        prev = cost[i - 1]
+        k = int(np.argmin(prev))
+        back[i] = np.where(prev <= prev[k] + change_cost, np.arange(per_bar), k)
+        cost[i] = here + np.minimum(prev, prev[k] + change_cost)
+    phase = np.zeros(n_beats, int)
+    phase[-1] = int(np.argmin(cost[-1]))
+    for i in range(n_beats - 1, 0, -1):
+        phase[i - 1] = back[i][phase[i]]
+    return np.flatnonzero(np.arange(n_beats) % per_bar == phase)
 
 
 def metre(marks, downbeats):
     """Beats, beats per bar and where bars start, from a tracker's marks and its first-beats.
 
-    The marks are first made into a steady pulse. The tracker's first-beats-of-the-bar then
-    say how pulses group: the spacings between them, counted in pulses, are mostly twos and
-    fours or mostly threes and sixes. Threes mean a beat of three pulses (6/8, 9/8, 12/8) when
-    such a beat lasts between 0.4 and 1.3 seconds, else three beats to the bar; twos mean two
-    or four beats to the bar, four when spacings of four are at least half as common as
-    spacings of two. A pulse faster than 0.4 seconds in twos is taken as half a beat.
-    Returns a dict: beats (times), per_bar, phase (index of a beat that starts a bar),
-    division (3 when the beat is known to divide in three, else None), and what was found."""
-    pulse, period, added = steady_pulse(marks)
+    The marks are first made into a steady pulse. If the tracker itself mostly marked every
+    second or third of those pulses, that spacing is the beat and the pulse was its
+    subdivision. The tracker's first-beats-of-the-bar then say how beats group: the spacings
+    between them are mostly twos and fours or mostly threes and sixes. Threes mean a beat of
+    three pulses (6/8, 9/8, 12/8) when such a beat lasts between 0.4 and 1.3 seconds, else
+    three beats to the bar; twos mean two or four beats to the bar, four when spacings of four
+    are at least half as common as spacings of two. A pulse faster than 0.4 seconds in twos is
+    taken as half a beat. The bar lines then follow the first-beats (follow_bars).
+    Returns a dict: beats (times), per_bar, bar_starts (indices of the beats that begin a
+    bar), division (3 when the beat is known to divide in three, else None), and what was found."""
+    pulse, period, added, own = steady_pulse(marks)
+    spacing = np.diff(own)
+    usual = int(np.bincount(spacing).argmax()) if len(spacing) else 1
+    if usual > 1:  # the tracker's own beat is every `usual`-th pulse
+        first = int(np.bincount(own % usual, minlength=usual).argmax())
+        pulse, period = pulse[first::usual], period * usual
     idx = np.unique([int(np.argmin(np.abs(pulse - d))) for d in downbeats]) if downbeats is not None and len(downbeats) >= 4 else np.array([], int)
     gaps = np.diff(idx)
     count = lambda n: int(np.sum(gaps == n))
@@ -103,10 +146,11 @@ def metre(marks, downbeats):
         k, division = (2, None) if period < 0.4 else (1, None)
         four = count(4 * k) >= 0.5 * count(2 * k) if len(idx) else True
         per_bar = 4 if four else 2
-    span = k * per_bar
-    start = int(np.bincount(idx % span, minlength=span).argmax()) if len(idx) else 0
-    beats = pulse[start % k :: k]
-    return {"beats": beats, "per_bar": per_bar, "phase": (start // k) % per_bar, "division": division, "pulse_sec": round(period, 3), "marks_added": added, "pulses_between_first_beats": {int(n): count(n) for n in sorted(set(gaps.tolist()))}}
+    start = int(np.bincount(idx % k, minlength=k).argmax()) if len(idx) else 0
+    beats = pulse[start::k]
+    firsts = np.unique([int(np.argmin(np.abs(beats - d))) for d in downbeats]) if len(idx) else np.array([], int)
+    bars = follow_bars(len(beats), firsts, per_bar) if len(firsts) else np.arange(0, len(beats), per_bar)
+    return {"beats": beats, "per_bar": per_bar, "phase": int(bars[0]) % per_bar, "bar_starts": bars, "division": division, "pulse_sec": round(period, 3), "marks_added": added, "tracker_marked_every": usual, "pulses_between_first_beats": {int(n): count(n) for n in sorted(set(gaps.tolist()))}}
 
 
 def from_taps(taps, bar_taps):
@@ -118,45 +162,107 @@ def from_taps(taps, bar_taps):
     30 ms early on average and scattered by 40 ms) and did not bring them closer to the true
     beat on any of three pieces (33 to 34 ms, 39 to 35, 37 to 43): in busy music the nearest
     note is often not the one on the beat. A tap error of that size is well inside an eighth
-    note, so the note values come out the same. Beats per bar is the commonest count between
-    two bar taps, and bars start where most bar taps say; without bar taps, four beats to the
-    bar from the first tap."""
+    note, so the note values come out the same.
+
+    Every bar tap is a bar line, so a bar has as many beats as were tapped in it: a change of
+    time signature, an upbeat or a bar stretched by a pause is written as it was tapped, and
+    nothing after it shifts. Counting a fixed number of beats from the first bar tap put a
+    third of the notes of a movement with repeats on the wrong beat of the bar, since one odd
+    bar moves every later bar line. Without bar taps: four beats to the bar from the first tap."""
     beats = np.array(sorted(taps), float)
     beats = beats[np.r_[True, np.diff(beats) > 0.05]]
     is_bar = np.array([bool(len(bar_taps)) and float(np.min(np.abs(np.asarray(bar_taps, float) - t))) < 2e-3 for t in beats])
     idx = np.flatnonzero(is_bar)
     gaps = np.diff(idx)
-    gaps = gaps[gaps >= 2]
     per_bar = int(np.bincount(gaps).argmax()) if len(gaps) else 4
-    phase = int(np.bincount(idx % per_bar, minlength=per_bar).argmax()) if len(idx) else 0
-    return {"beats": beats, "per_bar": per_bar, "phase": phase, "division": None, "taps": int(len(beats))}
+    if not len(idx):
+        idx = np.arange(0, len(beats), per_bar)
+    return {"beats": beats, "per_bar": per_bar, "phase": int(idx[0]) % per_bar, "bar_starts": idx, "division": None, "taps": int(len(beats))}
 
 
-def beat_division(onsets, beats):
-    """2 if the beats divide in halves and quarters, 3 if in thirds, judged by the note starts.
-
-    Starts on the beat or half way through it fit both and are left out. The rest are measured
-    against quarters of a beat and against sixths, each as a share of the distance random
-    starts would have. Three is chosen only when sixths fit clearly better (by a tenth);
-    otherwise two. With the true beats of five pieces this is right on four; the earlier
-    test, which counted starts near a third against starts near a half, called two of the
-    three pieces in simple time compound, because there are two thirds and one half.
-    Returns (division, misfit to quarters, misfit to sixths)."""
-    frac = np.asarray(amt.to_beats(np.asarray(onsets), beats)) % 1.0
-    frac = frac[(np.abs(frac - 0.5) > 0.06) & (frac > 0.06) & (frac < 0.94)]
-    if len(frac) < 20:
-        return 2, 1.0, 1.0
-    quarters = float(np.min(np.abs(frac[:, None] - np.arange(0, 1.01, 0.25)[None, :]), axis=1).mean() / 0.0625)
-    sixths = float(np.min(np.abs(frac[:, None] - np.arange(0, 1.01, 1 / 6)[None, :]), axis=1).mean() / (1 / 24))
-    return (3 if sixths <= 0.9 * quarters else 2), round(quarters, 2), round(sixths, 2)
+SCATTER = (0.015, 0.02, 0.03, 0.045, 0.065)  # seconds: how tightly notes are played to their place, tried in turn
+TRIPLET = 3.0  # what a bar in triplets must gain over the best plain grid: triplets are the exception
+FASTEST = 0.06  # seconds: no grid step is shorter than the fastest notes anyone plays, about sixteen a second
+UNIT = 48  # every position is counted in 48ths of a beat, which all the grids below divide
+SIMPLE = (1, 2, 4, 8, 16, 3, 6)  # steps per beat when the beat divides in two: plain values, and triplets
+COMPOUND = (3, 6, 12, 24)  # when it divides in three
 
 
-def lay_out(notes, beats, origin, grid, one_line):
-    """Notes -> [(start, length, [notes])] on the grid (units: beats), cleaned for reading."""
+def grids_by_bar(pos, lines, beat_sec, change_cost=6.0, division=None, sigma=0.03, stray=0.1):
+    """Which grid each bar is written on, and whether the beat divides in two or in three.
+
+    One grid for a whole piece fails wherever the tempo or the figuration changes: sixteenths
+    of a slow beat are too coarse for an Adagio's thirty-seconds, and a variation in triplets
+    has no place on a grid of sixteenths. So each bar takes the grid under which its note
+    starts are least surprising. A note is taken to sit on one of the grid's points, any of
+    them equally likely, and to be played within `sigma` seconds of it (the scatter of played
+    notes about their printed place: 12 to 25 ms on piano recordings, 42 ms on a slow string
+    quartet); or, one time in `stray`, to be no part of the rhythm at all (a wrong note of
+    the transcription, an ornament) and to fall anywhere. On a finer grid every note has more
+    places it could have been, which counts against it, so a finer grid wins only where
+    enough notes need it: about one in five at a slow tempo, and more and more as the grid
+    step nears the scatter, where "between two grid points" stops meaning anything and stray
+    notes would otherwise look like fast ones. A bar changes grid only when that makes the
+    notes less surprising by more than `change_cost`, so one odd bar does not.
+
+    The beat divides in three when the bars' best three-way grids make the piece less
+    surprising than their best two-way grids; triplets inside a two-way piece are then a
+    matter of single bars. pos: note starts in beats from the first bar line; lines: the bar
+    lines in beats; beat_sec: seconds per beat in each bar.
+    Returns (2 or 3, [steps per beat of each bar], surprise in two, surprise in three)."""
+    pos = np.asarray(pos, float)
+    n_bars = len(lines) - 1
+    bar = np.clip(np.searchsorted(lines, pos, side="right") - 1, 0, n_bars - 1)
+    sec = np.asarray(beat_sec, float)[bar]
+    grids = sorted(set(SIMPLE + COMPOUND))
+    cost = np.zeros((n_bars, len(grids)))
+    triplet_cols = []
+    for j, g in enumerate(grids):
+        f = (pos * g) % 1.0
+        d = np.minimum(f, 1.0 - f) / g * sec  # seconds from the nearest grid point
+        on_grid = (1.0 - stray) / g * np.exp(-0.5 * (d / sigma) ** 2) / (sigma * np.sqrt(2 * np.pi))
+        np.add.at(cost[:, j], bar, -np.log(on_grid + stray / sec))
+        if g > 3:
+            cost[np.asarray(beat_sec, float)[:n_bars] / g < FASTEST, j] = np.inf
+        if g in (3, 6):
+            triplet_cols.append(j)
+    two = float(cost[:, [grids.index(g) for g in SIMPLE if g not in COMPOUND]].min(axis=1).sum())
+    three = float(cost[:, [grids.index(g) for g in COMPOUND]].min(axis=1).sum())
+    if division is None:
+        division = 3 if three < two else 2
+    allowed = [grids.index(g) for g in (COMPOUND if division == 3 else SIMPLE)]
+    if division == 2:
+        cost[:, triplet_cols] += TRIPLET
+    c = cost[:, allowed]
+    best = np.zeros_like(c)
+    back = np.zeros(c.shape, int)
+    best[0] = c[0]
+    for b in range(1, n_bars):
+        stay = best[b - 1]
+        k = int(np.argmin(stay))
+        move = stay[k] + change_cost
+        back[b] = np.where(stay <= move, np.arange(len(allowed)), k)
+        best[b] = c[b] + np.minimum(stay, move)
+    path = [int(np.argmin(best[-1]))]
+    for b in range(n_bars - 1, 0, -1):
+        path.append(int(back[b][path[-1]]))
+    return division, [grids[allowed[k]] for k in path[::-1]], round(two, 1), round(three, 1), float(best[-1].min())
+
+
+def lay_out(notes, beats, origin, lines, grids, one_line):
+    """Notes -> [(start, length, [notes])] in 48ths of a beat from the first bar line, each
+    start and end moved onto the grid of its own bar, then cleaned for reading."""
+    lines = np.asarray(lines, float)
+
+    def snap(t):
+        x = float(amt.to_beats(t, beats)) - origin
+        g = grids[int(np.clip(np.searchsorted(lines, x, side="right") - 1, 0, len(grids) - 1))]
+        return int(round(x * g)) * (UNIT // g), UNIT // g
+
     groups = {}
     for n in notes:
-        s = round((float(amt.to_beats(n.start, beats)) - origin) * grid) / grid
-        e = max(round((float(amt.to_beats(n.end, beats)) - origin) * grid) / grid, s + 1.0 / grid)
+        s, step = snap(n.start)
+        e = max(snap(n.end)[0], s + step)
         groups.setdefault(s, []).append((e, n))
     starts = sorted(groups)
     out = []
@@ -167,7 +273,7 @@ def lay_out(notes, beats, origin, grid, one_line):
         end = max(e for e, _ in members)
         nxt = starts[i + 1] if i + 1 < len(starts) else None
         if nxt is not None:
-            if end > nxt or nxt - end < 0.5:  # legato, or a gap too short to be a rest
+            if end > nxt or nxt - end < UNIT // 2:  # legato, or a gap too short to be a rest
                 end = nxt
         seen = {}
         for _, n in members:
@@ -176,14 +282,15 @@ def lay_out(notes, beats, origin, grid, one_line):
     return out
 
 
-def pieces(a, b, grid, per_bar):
-    """Split the span [a, b), counted in grid steps, the way it is written: at every bar line,
-    and at every beat it crosses unless it starts on a beat and lasts whole beats. A note that
-    starts between beats and runs into the next beat is shown as two tied notes, and rests
-    never hide where the beats are. Returns [(start, length)]."""
-    out, bar = [], grid * per_bar
+def pieces(a, b, grid, bar_lines):
+    """Split the span [a, b), counted in grid steps, the way it is written: at every bar line
+    (`bar_lines`, in grid steps, ascending), and at every beat it crosses unless it starts on a
+    beat and lasts whole beats. A note that starts between beats and runs into the next beat
+    is shown as two tied notes, and rests never hide where the beats are. Returns [(start, length)]."""
+    out = []
     while a < b:
-        stop = min(b, (a // bar + 1) * bar)
+        k = int(np.searchsorted(bar_lines, a, side="right"))
+        stop = min(b, int(bar_lines[k])) if k < len(bar_lines) else b
         if a % grid == 0 and stop - a >= grid:
             take = (stop - a) // grid * grid
         else:
@@ -196,22 +303,48 @@ def pieces(a, b, grid, per_bar):
 def note_values(length):
     """A length in quarter notes as note values that exist (longest first), to be tied."""
     out = []
-    for v in (6.0, 4.0, 3.0, 2.0, 1.5, 1.0, 0.75, 0.5, 0.25):
+    for v in (6.0, 4.0, 3.0, 2.0, 1.5, 1.0, 0.75, 0.5, 0.375, 0.25, 0.1875, 0.125, 0.0625):
         while length >= v - 1e-9:
             out.append(v)
             length -= v
     return out
 
 
-def write(path, parts, beats, downbeats=None, key_change_sec=4.0, marks=False, title=None, taps=False):
-    """parts: [(name, clef, notes, one_line)] with notes in the recording's seconds. `beats`
+def values_within(a, n, division):
+    """The note values for a span of `n` 48ths of a beat that starts `a` 48ths into the piece
+    (a whole number of beats, or a span inside one beat), as quarter lengths to be tied.
+
+    When the beat divides in two, a span that begins and ends on plain subdivisions of the
+    beat is written in plain values; any other is a triplet figure and is written in triplet
+    values (a triplet quarter, eighth or sixteenth), each starting where one can."""
+    from fractions import Fraction
+
+    if division == 3:
+        return note_values(n / UNIT * 1.5)
+    if a % 3 == 0 and n % 3 == 0:
+        return note_values(n / UNIT)
+    out, at = [], a % UNIT
+    while n > 0:
+        v = next((v for v in (32, 16, 8) if v <= n and at % min(v, 16) == 0), None)
+        if v is None:  # not on the triplet grid either: leave the engraver to make what it can of it
+            out.append(Fraction(n, UNIT))
+            break
+        out.append(Fraction(v, UNIT))
+        at, n = at + v, n - v
+    return out
+
+
+def plan(parts, beats, downbeats=None, key_change_sec=4.0, taps=False, **grid_options):
+    """Every decision about how the notes are written, before anything is engraved.
+
+    parts: [(name, clef, notes, one_line)] with notes in the recording's seconds. `beats`
     with `downbeats` are a beat tracker's marks (made steady and grouped by `metre`), or with
     `taps` a person's taps (`from_taps`); `beats` alone are taken as they are, four to the bar.
-    Returns a dict describing the choices made."""
-    from music21 import chord as m21chord
-    from music21 import clef, instrument, key as m21key, metadata, meter, note as m21note, pitch as m21pitch, stream, tempo, tie as m21tie
-    from music21.stream import makeNotation
-
+    Returns a dict: the commonest time signature and the one of every bar, the bar lines
+    (in beats from the first), how the beat divides, the grid of every bar (steps per beat),
+    quarter notes per beat, the key of every bar, and for each part its events [(start,
+    length, notes)] counted in 48ths of a beat from the first bar line. scripts/eval_rhythm.py
+    checks these against a printed score."""
     if taps:
         found = from_taps(beats, [] if downbeats is None else downbeats)
     elif downbeats is not None:
@@ -220,59 +353,94 @@ def write(path, parts, beats, downbeats=None, key_change_sec=4.0, marks=False, t
         found = {"beats": np.asarray(beats, float), "per_bar": 4, "phase": 0, "division": None}
     beats, per_bar, phase = found["beats"], found["per_bar"], found["phase"]
     everything = [n for _, _, notes, _ in parts for n in notes]
-    division, quarters_misfit, sixths_misfit = beat_division([n.start for n in everything], beats)
-    division = found["division"] or division
-    # the finest note value written is the finest the note starts call for: eighths, unless
-    # at least a quarter of the starts lie nearer a sixteenth between two eighths than an eighth
-    frac = (np.asarray(amt.to_beats(np.array([n.start for n in everything]), beats)) * division) % 1.0
-    between = float(np.mean(np.abs(frac - 0.5) < 0.25))
-    grid = division * (2 if between >= 0.25 else 1)
-    ql = 1.5 if division == 3 else 1.0  # quarter lengths per beat
-    signature = "%d/8" % (3 * per_bar) if division == 3 else "%d/4" % per_bar
-    # the first full bar starts at beat `phase`; earlier notes get whole bars of their own
+    # bar lines, counted in beats: where the taps put them, else every `per_bar` beats from
+    # beat `phase`; whole bars are added before and after until every note is inside one
     earliest = min(float(amt.to_beats(n.start, beats)) for n in everything)
-    origin = phase - per_bar * math.ceil(max(phase - earliest, 0.0) / per_bar)
-    last = max(float(amt.to_beats(n.end, beats)) for n in everything) - origin
-    n_bars = int(math.ceil(last / per_bar)) + 1
-    bar_times = [float(np.interp(origin + b * per_bar, np.arange(len(beats)), beats, left=beats[0] + (origin + b * per_bar) * np.median(np.diff(beats)), right=beats[-1] + (origin + b * per_bar - len(beats) + 1) * np.median(np.diff(beats)))) for b in range(n_bars)]
+    latest = max(float(amt.to_beats(n.end, beats)) for n in everything)
+    lines = [int(x) for x in found["bar_starts"]] if "bar_starts" in found else [phase]
+    while lines[0] > earliest:
+        lines.insert(0, lines[0] - per_bar)
+    while lines[-1] <= latest + per_bar:
+        lines.append(lines[-1] + per_bar)
+    origin = lines[0]
+    lines = [x - origin for x in lines]
+    n_bars = len(lines) - 1
+    step = float(np.median(np.diff(beats)))
+    bar_times = [float(np.interp(origin + x, np.arange(len(beats)), beats, left=beats[0] + (origin + x) * step, right=beats[-1] + (origin + x - len(beats) + 1) * step)) for x in lines[:-1]]
     bar_sec = float(np.median(np.diff(bar_times))) if n_bars > 1 else 2.0
     keys = amt.key_by_section(everything, bar_times, change_cost=key_change_sec / bar_sec)
-    bpm = 60.0 / float(np.median(np.diff(beats)))
+    bpm = 60.0 / step
+    # how the beat divides, and the grid of every bar, from how the note starts fit (grids_by_bar)
+    # a note only one of two note sources wrote keeps that source's own timing (and is more
+    # often wrong), so where a cross-check was run only the notes both wrote say what the grid is
+    voters = [n for n in everything if n.seen >= 1.0]
+    if len(voters) < 0.3 * len(everything):
+        voters = everything
+    starts = np.asarray(amt.to_beats(np.array([n.start for n in voters]), beats)) - origin
+    beat_sec = np.diff(np.r_[bar_times, bar_times[-1] + bar_sec]) / np.maximum(np.diff(lines), 1)
+    sigmas = grid_options.pop("sigmas", SCATTER)
+    tried = {x: grids_by_bar(starts, lines, beat_sec, division=found["division"], sigma=x, **grid_options) for x in sigmas}
+    sigma = min(tried, key=lambda x: tried[x][4])
+    division, grids, fit_two, fit_three, _ = tried[sigma]
+    ql = 1.5 if division == 3 else 1.0  # quarter lengths per beat
+    signatures = ["%d/8" % (3 * n) if division == 3 else "%d/4" % n for n in np.diff(lines)]
+    signature = max(set(signatures), key=signatures.count)
+    laid = [(label, clef_name, lay_out(notes, beats, origin, lines, grids, one_line)) for label, clef_name, notes, one_line in parts]
+    names = {1: "quarter", 2: "eighth", 4: "sixteenth", 8: "thirty-second", 16: "sixty-fourth", 3: "triplet eighth", 6: "triplet sixteenth"} if division == 2 else {3: "eighth", 6: "sixteenth", 12: "thirty-second", 24: "sixty-fourth"}
+    finest = {names[g]: grids.count(g) for g in sorted(set(grids))}
+    changes = [(b + 1, k) for b, k in enumerate(keys) if b == 0 or keys[b - 1] != k]
+    odd = [(b + 1, x) for b, x in enumerate(signatures) if x != signature and (b == 0 or signatures[b - 1] != x)]
+    report = {"time_signature": signature, "bars_in_another_time_signature": {"bars": sum(x != signature for x in signatures), "first_of_each_run": odd[:12]}, "beats_per_bar": per_bar, "beat_divides_in": division, "cost_of_describing_the_note_starts_in_two_and_in_three": [fit_two, fit_three], "timing_scatter_sec": sigma, "bars_by_finest_note_value": finest, "bars": n_bars, "tempo_bpm": round(bpm, 1), "key_signatures_from_bar": changes}
+    report.update({k: found[k] for k in ("pulse_sec", "marks_added", "tracker_marked_every", "pulses_between_first_beats", "taps") if k in found})
+    return {"signature": signature, "per_bar": per_bar, "division": division, "grid": UNIT, "grids": grids, "quarters_per_beat": ql, "bars": n_bars, "bar_lines": lines, "signatures": signatures, "keys": keys, "bpm": bpm, "beats": beats, "origin": origin, "parts": laid, "report": report}
+
+
+def write(path, parts, beats, downbeats=None, key_change_sec=4.0, marks=False, title=None, taps=False):
+    """Engrave what `plan` decided as MusicXML. Returns a dict describing the choices made."""
+    from music21 import chord as m21chord
+    from music21 import clef, instrument, key as m21key, metadata, meter, note as m21note, pitch as m21pitch, stream, tempo, tie as m21tie
+    from music21.stream import makeNotation
+
+    p = plan(parts, beats, downbeats, key_change_sec, taps)
+    division, grid, ql, n_bars, keys, bpm = (p[k] for k in ("division", "grid", "quarters_per_beat", "bars", "keys", "bpm"))
+    lines = np.array(p["bar_lines"]) * grid  # bar lines in grid steps
+    whole_bars = {int(a): int(b - a) for a, b in zip(lines, lines[1:])}
 
     score = stream.Score()
     score.insert(0, metadata.Metadata())
     if title:
         score.metadata.title = title
     score.metadata.composer = "transcribed from a recording"
-    for label, clef_name, notes, one_line in parts:
+    for label, clef_name, events in p["parts"]:
         part = stream.Part()
         inst = instrument.Instrument()
         inst.partName = label
         part.insert(0, inst)
-        part.insert(0, {"treble": clef.TrebleClef(), "bass": clef.BassClef()}[clef_name])
-        part.insert(0, meter.TimeSignature(signature))
+        part.insert(0, {"treble": clef.TrebleClef(), "alto": clef.AltoClef(), "bass": clef.BassClef()}[clef_name])
+        for b, x in enumerate(p["signatures"]):
+            if b == 0 or p["signatures"][b - 1] != x:
+                part.insert(p["bar_lines"][b] * ql, meter.TimeSignature(x))
         part.insert(0, tempo.MetronomeMark(number=round(bpm), referent=1.5 if division == 3 else 1.0))
         for b, k in enumerate(keys):
             if b == 0 or keys[b - 1] != k:
-                part.insert(b * per_bar * ql, m21key.KeySignature(k))
+                part.insert(p["bar_lines"][b] * ql, m21key.KeySignature(k))
         unit = ql / grid  # quarter lengths per grid step
         at = 0
-        events = [(int(round(start * grid)), int(round(length * grid)), members) for start, length, members in lay_out(notes, beats, origin, grid, one_line)]
-        for start, length, members in events + [(n_bars * per_bar * grid, 0, None)]:
-            spans = [(a, n, None) for a, n in pieces(at, start, grid, per_bar)]  # the silence before it
+        for start, length, members in events + [(int(lines[-1]), 0, None)]:
+            spans = [(a, n, None) for a, n in pieces(at, start, grid, lines)]  # the silence before it
             if members:
-                spans += [(a, n, members) for a, n in pieces(start, start + length, grid, per_bar)]
+                spans += [(a, n, members) for a, n in pieces(start, start + length, grid, lines)]
             sounding = [x for x in spans if x[2]]
             for a, n, who in spans:
-                values = note_values(n * unit)
+                values = values_within(a, n, division)
                 offset = a * unit
                 for j, v in enumerate(values):
                     if who is None:
                         el = m21note.Rest()
-                        if n == per_bar * grid:
+                        if a in whole_bars and whole_bars[a] == n:
                             el.fullMeasure = True
                     else:
-                        k = keys[min(a // (per_bar * grid), len(keys) - 1)]
+                        k = keys[min(max(int(np.searchsorted(lines, a, side="right")) - 1, 0), len(keys) - 1)]
                         names = [amt.spell(x.pitch, k) for x in sorted(who, key=lambda x: x.pitch)]
                         el = m21note.Note(m21pitch.Pitch(names[0])) if len(names) == 1 else m21chord.Chord([m21pitch.Pitch(x) for x in names])
                         first = (a, n) == sounding[0][:2] and j == 0
@@ -290,9 +458,15 @@ def write(path, parts, beats, downbeats=None, key_change_sec=4.0, marks=False, t
         measured = part.makeMeasures()
         # print an accidental only where the key signature and the bar so far do not already say it
         makeNotation.makeAccidentalsInMeasureStream(measured, overrideStatus=True)
+        # beams and triplet brackets are made here, and the exporter is told to leave the
+        # notation alone: left to itself it joins tied triplet notes into one note of a plain
+        # value standing on a triplet's place, which no notation program can read
+        try:
+            measured.makeBeams(inPlace=True)
+        except Exception:
+            pass
+        for m in measured.getElementsByClass(stream.Measure):
+            makeNotation.makeTupletBrackets(m, inPlace=True)
         score.insert(0, measured)
-    score.write("musicxml", fp=str(path))
-    changes = [(b + 1, k) for b, k in enumerate(keys) if b == 0 or keys[b - 1] != k]
-    out = {"time_signature": signature, "beats_per_bar": per_bar, "beat_divides_in": division, "misfit_of_note_starts_to_quarters_and_to_sixths_of_a_beat": [quarters_misfit, sixths_misfit], "finest_note_value": "sixteenth" if grid > division else "eighth", "share_of_starts_between_eighths": round(between, 2), "bars": n_bars, "tempo_bpm": round(bpm, 1), "key_signatures_from_bar": changes}
-    out.update({k: found[k] for k in ("pulse_sec", "marks_added", "pulses_between_first_beats", "taps") if k in found})
-    return out
+    score.write("musicxml", fp=str(path), makeNotation=False)
+    return p["report"]
