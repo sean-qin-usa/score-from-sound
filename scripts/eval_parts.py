@@ -10,7 +10,11 @@ note heard at all, and is it given to the right instrument? For every part of th
   by register           the first of these again, by how high the note is
 
 and for each of the transcription's tracks, how many of its notes are that instrument's notes
-in the score, the other instrument's, or nobody's.
+in the score, the other instrument's, or nobody's. That count pairs notes one to one, so a
+trill the score writes as one note, a tremolo with one stroke more or fewer, or a note half a
+second off all count against the track although every pitch is right. The last figures
+therefore ask only whether the pitch was sounding in the score at that moment: in the track's
+own parts, only in the other instrument's, or nowhere (a wrong note in the plain sense).
 
 usage: python -I scripts/eval_parts.py <score.mid> <recording> <model.mid> [--tol 0.3] [--transpose auto] [--out report.json]
 """
@@ -86,7 +90,24 @@ def main():
         mine = {e for _, e in eval_urmp.match(own, est)}
         theirs = {e for _, e in eval_urmp.match(other, est)} - mine
         n = max(len(est), 1)
-        report["tracks"][fam] = {"notes": len(est), "recall_of_its_parts": round(len(mine) / max(len(own), 1), 3), "in_its_own_parts": round(len(mine) / n, 3), "in_the_other_instruments_parts": round(len(theirs) / n, 3), "in_no_part": round(1 - len(mine | theirs) / n, 3)}
+
+        def sounding(group):
+            spans = {}
+            for g in group:
+                spans.setdefault(g["pitch"], []).append((g["start"] - args.tol, g["end"]))
+            return np.array([any(a <= x.start < b for a, b in spans.get(x.pitch, ())) for x in est], dtype=bool)
+
+        here, there = sounding(own), sounding(other)
+        report["tracks"][fam] = {
+            "notes": len(est),
+            "recall_of_its_parts": round(len(mine) / max(len(own), 1), 3),
+            "in_its_own_parts": round(len(mine) / n, 3),
+            "in_the_other_instruments_parts": round(len(theirs) / n, 3),
+            "in_no_part": round(1 - len(mine | theirs) / n, 3),
+            "pitch_sounding_in_its_own_parts": round(float(here.sum()) / n, 3),
+            "pitch_sounding_only_in_the_other_instruments": round(float((there & ~here).sum()) / n, 3),
+            "pitch_sounding_nowhere_in_the_score": round(float((~here & ~there).sum()) / n, 3),
+        }
     text = json.dumps(report, indent=1)
     print(text)
     if args.out:

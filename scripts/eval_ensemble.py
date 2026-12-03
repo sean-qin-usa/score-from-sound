@@ -82,6 +82,9 @@ def line_up(score, audio, transpose="auto", how="notes"):
         placed, moves = eval_score.settle_parts(placed, triples)
         if moves:
             info["parts_moved_against_the_others"] = moves
+        placed, octaves = eval_score.settle_octaves(placed, triples)
+        if octaves:
+            info["stretches_moved_an_octave"] = octaves
     info.update(aligned_by=how, recording_seconds=round(len(y) / amt.SR, 1), placed=placed)
     return parts, warp, heard, y, info
 

@@ -355,6 +355,64 @@ def settle_parts(placed, heard_notes, window=20.0, reach=1.0, step=0.02, tol=0.0
     return out, moves
 
 
+def settle_octaves(placed, heard_notes, run=8, tol=0.15):
+    """Move stretches of a single-line part that the recording hears an octave away.
+
+    A score read from pages loses its 8va lines, and an edition may print a passage an octave
+    from where it is played. For a part that is one line (fewer than 15% of its notes overlap
+    another of its notes) each note is checked against the notes heard: at its written pitch,
+    an octave up, an octave down. Where, in `run` consecutive notes, at least five are heard at
+    the same octave away and that is more than twice those heard as written plus two, the
+    stretch is moved. A sound an octave away does not count where the score has a note there
+    in any part: without that, a line doubled in octaves by another part (a right hand over a
+    left hand, a second violin under a first) was moved onto its double. Parts with chords
+    are left alone for the same reason within one part. Returns (placed, list of the moves
+    made)."""
+    by_pitch = {}
+    for s0, _, p0 in heard_notes:
+        by_pitch.setdefault(p0, []).append(s0)
+    by_pitch = {p0: np.sort(np.array(v)) for p0, v in by_pitch.items()}
+
+    def has(p0, t, among=by_pitch):
+        h = among.get(p0)
+        return h is not None and bool(np.any(np.abs(h - t) <= tol))
+
+    written = {}
+    for _, notes in placed:
+        for s0, _, p0, _ in notes:
+            written.setdefault(p0, []).append(s0)
+    written = {p0: np.sort(np.array(v)) for p0, v in written.items()}
+
+    out, moves = [], []
+    for name, notes in placed:
+        notes = sorted(notes)
+        overlapping = sum(1 for a, b in zip(notes, notes[1:]) if b[0] < a[1] - 0.05)
+        if len(notes) < run or overlapping > 0.15 * len(notes):
+            out.append((name, notes))
+            continue
+        # a sound an octave away that the score itself has there (another part doubling this one
+        # in octaves) is that part's note, and says nothing about this one
+        m = np.array([[has(p0, s0), has(p0 + 12, s0) and not has(p0 + 12, s0, written), has(p0 - 12, s0) and not has(p0 - 12, s0, written)] for s0, _, p0, _ in notes])
+        shift = np.zeros(len(notes), int)
+        for col, by in ((1, 12), (2, -12)):
+            for i in range(len(notes) - run + 1):
+                w = m[i : i + run]
+                if w[:, col].sum() >= 5 and w[:, col].sum() >= 2 * w[:, 0].sum() + 2:
+                    shift[i : i + run] = by
+        i = 0
+        while i < len(notes):
+            if shift[i]:
+                j = i
+                while j < len(notes) and shift[j] == shift[i]:
+                    j += 1
+                moves.append({"part": name, "from_sec": round(notes[i][0], 1), "to_sec": round(notes[j - 1][0], 1), "notes": j - i, "moved_by_semitones": int(shift[i])})
+                i = j
+            else:
+                i += 1
+        out.append((name, [(s0, e0, p0 + int(d), q0) for (s0, e0, p0, q0), d in zip(notes, shift)]))
+    return out, moves
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("score")
