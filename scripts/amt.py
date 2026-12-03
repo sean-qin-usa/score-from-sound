@@ -707,6 +707,7 @@ def write_musicxml(path, tracks, bpm, key=None, meter="4/4", unsure_below=None, 
     from music21 import chord as m21chord
     from music21 import clef, instrument, metadata, meter as m21meter, note as m21note, stream, tempo
     from music21 import key as m21key
+    from music21.stream import makeNotation
 
     score = stream.Score()
     score.insert(0, metadata.Metadata())
@@ -742,5 +743,7 @@ def write_musicxml(path, tracks, bpm, key=None, meter="4/4", unsure_below=None, 
                 el.notehead = "x"  # pitch is a guess: spoken or unclear
             part.insert(on, el)
         part.makeVoices(inPlace=True, fillGaps=True) if part.hasVoices() else None
-        score.insert(0, part.makeMeasures().makeTies().makeRests(fillGaps=True, inPlace=False))
+        measured = part.makeMeasures().makeTies().makeRests(fillGaps=True, inPlace=False)
+        makeNotation.makeAccidentalsInMeasureStream(measured, overrideStatus=True)  # accidentals follow the key signature
+        score.insert(0, measured)
     score.write("musicxml", fp=str(path))

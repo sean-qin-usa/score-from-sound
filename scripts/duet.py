@@ -539,6 +539,9 @@ def main():
     ap.add_argument("--drop-blips", action="store_true", help="remove short notes on an overtone of a louder note (also hides some real octave doublings)")
     ap.add_argument("--drop-overtones", action="store_true", help="remove quiet notes an octave above a louder one (also removes real octave doublings)")
     ap.add_argument("--frame", type=float, default=0.3)
+    ap.add_argument("--beats", default=None, help="beats and first-beats-of-the-bar from scripts/run_beats.py (a .json file); without it the plain beat finder is used and four beats to the bar are assumed")
+    ap.add_argument("--key-change-sec", type=float, default=4.0, help="how many seconds of out-of-key music a change of key signature must save; raise it to keep one signature through passing modulations")
+    ap.add_argument("--title", default=None)
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -669,11 +672,23 @@ def main():
     gA, gB = amt.warp(A, beats, bpm, grid=4), amt.warp(B, beats, bpm, grid=4)
     gAcc = amt.warp(accompaniment, beats, bpm, grid=4)
     amt.write_midi(out / "duet_gridded.mid", [(names[0], 40, gA), (names[1], 40, gB)] + ([("Accompaniment (as labelled by the model)", 0, gAcc)] if gAcc else []), bpm)
-    staves = [(names[0], "treble", gA), (names[1], "treble", gB)]
-    if gAcc:  # a keyboard part on two staves, divided between the hands
-        left, right = split_hands(gAcc)
-        staves += [("Accompaniment, right hand", "treble", right), ("Accompaniment, left hand", "bass", left)]
-    amt.write_musicxml(out / "duet.musicxml", staves, bpm, unsure_below=0.5, unsure_style="color")
+    # the score: score.musicxml to play from, duet.musicxml the same with the doubted notes coloured
+    import score as score_writer
+
+    score_beats, downbeats = beats, None
+    if args.beats:
+        found = json.loads(Path(args.beats).read_text())
+        score_beats, downbeats = np.array(found["beats"]), np.array(found["downbeats"])
+    staves = [(names[0], "treble", A, True), (names[1], "treble", B, True)]
+    # a handful of stray notes on another instrument's track is not an accompaniment
+    if len(accompaniment) >= max(30, 0.03 * (len(A) + len(B) + len(accompaniment))):
+        left, right = split_hands(accompaniment)
+        staves += [("Accompaniment, right hand", "treble", right, False), ("Accompaniment, left hand", "bass", left, False)]
+    report["score"] = score_writer.write(out / "score.musicxml", staves, score_beats, downbeats, key_change_sec=args.key_change_sec, title=args.title)
+    report["score"]["beats_from"] = "beat tracker" if args.beats else "plain beat finder, four beats to the bar assumed"
+    score_writer.write(out / "duet.musicxml", staves, score_beats, downbeats, key_change_sec=args.key_change_sec, marks=True, title=args.title)
+    (out / "report.json").write_text(json.dumps(report, indent=1))
+    print(json.dumps(report["score"], indent=1))
 
 
 if __name__ == "__main__":
