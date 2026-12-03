@@ -2,11 +2,12 @@
 
 What separates a playable score from a list of notes is decided here, each by a stated rule:
 
-  beats and bars   from a beat tracker's marks (scripts/run_beats.py) when given, made into a
+  beats and bars   from a person's taps (scripts/tap_along.html), used as tapped; or from a
+                   beat tracker's marks (scripts/run_beats.py), made into a
                    steady pulse and grouped into beats and bars (steady_pulse, metre); else
                    from the plain beat finder with four beats to the bar
-  how beats divide in two or in three: whichever the notes' own starts say (more of them a
-                   third of the way through a beat than half way means three, and the piece is
+  how beats divide in two or in three: whichever the notes' own starts fit (three only when
+                   they fit sixths of a beat clearly better than quarters; the piece is then
                    written in 6/8, 9/8 or 12/8 with the beat as a dotted quarter)
   one line         in a part for one melodic instrument a note ends where the next begins;
                    two notes are a double stop only if they start together
@@ -108,12 +109,46 @@ def metre(marks, downbeats):
     return {"beats": beats, "per_bar": per_bar, "phase": (start // k) % per_bar, "division": division, "pulse_sec": round(period, 3), "marks_added": added, "pulses_between_first_beats": {int(n): count(n) for n in sorted(set(gaps.tolist()))}}
 
 
+def from_taps(taps, bar_taps):
+    """Beats and bars from a person tapping along (scripts/tap_along.html).
+
+    A person's taps are complete and in the right metre, which no tracker here manages on
+    freely played music. They are used as tapped. Moving each tap onto the nearest note start,
+    and first taking out the lag all taps share, was tried on simulated taps (the true beats,
+    30 ms early on average and scattered by 40 ms) and did not bring them closer to the true
+    beat on any of three pieces (33 to 34 ms, 39 to 35, 37 to 43): in busy music the nearest
+    note is often not the one on the beat. A tap error of that size is well inside an eighth
+    note, so the note values come out the same. Beats per bar is the commonest count between
+    two bar taps, and bars start where most bar taps say; without bar taps, four beats to the
+    bar from the first tap."""
+    beats = np.array(sorted(taps), float)
+    beats = beats[np.r_[True, np.diff(beats) > 0.05]]
+    is_bar = np.array([bool(len(bar_taps)) and float(np.min(np.abs(np.asarray(bar_taps, float) - t))) < 2e-3 for t in beats])
+    idx = np.flatnonzero(is_bar)
+    gaps = np.diff(idx)
+    gaps = gaps[gaps >= 2]
+    per_bar = int(np.bincount(gaps).argmax()) if len(gaps) else 4
+    phase = int(np.bincount(idx % per_bar, minlength=per_bar).argmax()) if len(idx) else 0
+    return {"beats": beats, "per_bar": per_bar, "phase": phase, "division": None, "taps": int(len(beats))}
+
+
 def beat_division(onsets, beats):
-    """2 if the beats divide in halves and quarters, 3 if in thirds, judged by the note starts."""
+    """2 if the beats divide in halves and quarters, 3 if in thirds, judged by the note starts.
+
+    Starts on the beat or half way through it fit both and are left out. The rest are measured
+    against quarters of a beat and against sixths, each as a share of the distance random
+    starts would have. Three is chosen only when sixths fit clearly better (by a tenth);
+    otherwise two. With the true beats of five pieces this is right on four; the earlier
+    test, which counted starts near a third against starts near a half, called two of the
+    three pieces in simple time compound, because there are two thirds and one half.
+    Returns (division, misfit to quarters, misfit to sixths)."""
     frac = np.asarray(amt.to_beats(np.asarray(onsets), beats)) % 1.0
-    thirds = np.sum((np.abs(frac - 1 / 3) < 0.06) | (np.abs(frac - 2 / 3) < 0.06))
-    halves = np.sum(np.abs(frac - 0.5) < 0.06)
-    return (3 if thirds > 1.5 * halves else 2), int(thirds), int(halves)
+    frac = frac[(np.abs(frac - 0.5) > 0.06) & (frac > 0.06) & (frac < 0.94)]
+    if len(frac) < 20:
+        return 2, 1.0, 1.0
+    quarters = float(np.min(np.abs(frac[:, None] - np.arange(0, 1.01, 0.25)[None, :]), axis=1).mean() / 0.0625)
+    sixths = float(np.min(np.abs(frac[:, None] - np.arange(0, 1.01, 1 / 6)[None, :]), axis=1).mean() / (1 / 24))
+    return (3 if sixths <= 0.9 * quarters else 2), round(quarters, 2), round(sixths, 2)
 
 
 def lay_out(notes, beats, origin, grid, one_line):
@@ -141,21 +176,51 @@ def lay_out(notes, beats, origin, grid, one_line):
     return out
 
 
-def write(path, parts, beats, downbeats=None, key_change_sec=4.0, marks=False, title=None):
+def pieces(a, b, grid, per_bar):
+    """Split the span [a, b), counted in grid steps, the way it is written: at every bar line,
+    and at every beat it crosses unless it starts on a beat and lasts whole beats. A note that
+    starts between beats and runs into the next beat is shown as two tied notes, and rests
+    never hide where the beats are. Returns [(start, length)]."""
+    out, bar = [], grid * per_bar
+    while a < b:
+        stop = min(b, (a // bar + 1) * bar)
+        if a % grid == 0 and stop - a >= grid:
+            take = (stop - a) // grid * grid
+        else:
+            take = min(stop, (a // grid + 1) * grid) - a
+        out.append((a, take))
+        a += take
+    return out
+
+
+def note_values(length):
+    """A length in quarter notes as note values that exist (longest first), to be tied."""
+    out = []
+    for v in (6.0, 4.0, 3.0, 2.0, 1.5, 1.0, 0.75, 0.5, 0.25):
+        while length >= v - 1e-9:
+            out.append(v)
+            length -= v
+    return out
+
+
+def write(path, parts, beats, downbeats=None, key_change_sec=4.0, marks=False, title=None, taps=False):
     """parts: [(name, clef, notes, one_line)] with notes in the recording's seconds. `beats`
-    with `downbeats` are a beat tracker's marks (made steady and grouped by `metre`); `beats`
-    alone are taken as they are, four to the bar. Returns a dict describing the choices made."""
+    with `downbeats` are a beat tracker's marks (made steady and grouped by `metre`), or with
+    `taps` a person's taps (`from_taps`); `beats` alone are taken as they are, four to the bar.
+    Returns a dict describing the choices made."""
     from music21 import chord as m21chord
-    from music21 import clef, instrument, key as m21key, metadata, meter, note as m21note, pitch as m21pitch, stream, tempo
+    from music21 import clef, instrument, key as m21key, metadata, meter, note as m21note, pitch as m21pitch, stream, tempo, tie as m21tie
     from music21.stream import makeNotation
 
-    if downbeats is not None:
+    if taps:
+        found = from_taps(beats, [] if downbeats is None else downbeats)
+    elif downbeats is not None:
         found = metre(np.asarray(beats, float), np.asarray(downbeats, float))
     else:
         found = {"beats": np.asarray(beats, float), "per_bar": 4, "phase": 0, "division": None}
     beats, per_bar, phase = found["beats"], found["per_bar"], found["phase"]
     everything = [n for _, _, notes, _ in parts for n in notes]
-    division, thirds, halves = beat_division([n.start for n in everything], beats)
+    division, quarters_misfit, sixths_misfit = beat_division([n.start for n in everything], beats)
     division = found["division"] or division
     # the finest note value written is the finest the note starts call for: eighths, unless
     # at least a quarter of the starts lie nearer a sixteenth between two eighths than an eighth
@@ -178,6 +243,7 @@ def write(path, parts, beats, downbeats=None, key_change_sec=4.0, marks=False, t
     score.insert(0, metadata.Metadata())
     if title:
         score.metadata.title = title
+    score.metadata.composer = "transcribed from a recording"
     for label, clef_name, notes, one_line in parts:
         part = stream.Part()
         inst = instrument.Instrument()
@@ -189,24 +255,44 @@ def write(path, parts, beats, downbeats=None, key_change_sec=4.0, marks=False, t
         for b, k in enumerate(keys):
             if b == 0 or keys[b - 1] != k:
                 part.insert(b * per_bar * ql, m21key.KeySignature(k))
-        for start, length, members in lay_out(notes, beats, origin, grid, one_line):
-            k = keys[min(int(start // per_bar), len(keys) - 1)]
-            names = [amt.spell(n.pitch, k) for n in sorted(members, key=lambda n: n.pitch)]
-            el = m21note.Note(m21pitch.Pitch(names[0])) if len(names) == 1 else m21chord.Chord([m21pitch.Pitch(x) for x in names])
-            el.quarterLength = length * ql
-            if marks and any(n.seen < 1.0 for n in members):
-                el.style.color = "#1f6fd0"  # only one of two note sources wrote this note
-            elif marks and any(n.conf < 0.5 for n in members):
-                el.style.color = "#d00000"  # the checks disagree about who plays it
-            part.insert(start * ql, el)
-        if part.highestTime < n_bars * per_bar * ql:  # every part runs to the last bar
-            part.insert(n_bars * per_bar * ql - 1.0 / grid * ql, m21note.Rest(quarterLength=ql / grid))
-        measured = part.makeMeasures().makeTies().makeRests(fillGaps=True, inPlace=False)
+        unit = ql / grid  # quarter lengths per grid step
+        at = 0
+        events = [(int(round(start * grid)), int(round(length * grid)), members) for start, length, members in lay_out(notes, beats, origin, grid, one_line)]
+        for start, length, members in events + [(n_bars * per_bar * grid, 0, None)]:
+            spans = [(a, n, None) for a, n in pieces(at, start, grid, per_bar)]  # the silence before it
+            if members:
+                spans += [(a, n, members) for a, n in pieces(start, start + length, grid, per_bar)]
+            sounding = [x for x in spans if x[2]]
+            for a, n, who in spans:
+                values = note_values(n * unit)
+                offset = a * unit
+                for j, v in enumerate(values):
+                    if who is None:
+                        el = m21note.Rest()
+                        if n == per_bar * grid:
+                            el.fullMeasure = True
+                    else:
+                        k = keys[min(a // (per_bar * grid), len(keys) - 1)]
+                        names = [amt.spell(x.pitch, k) for x in sorted(who, key=lambda x: x.pitch)]
+                        el = m21note.Note(m21pitch.Pitch(names[0])) if len(names) == 1 else m21chord.Chord([m21pitch.Pitch(x) for x in names])
+                        first = (a, n) == sounding[0][:2] and j == 0
+                        final = (a, n) == sounding[-1][:2] and j == len(values) - 1
+                        if not (first and final):
+                            el.tie = m21tie.Tie("start" if first else "stop" if final else "continue")
+                        if marks and any(x.seen < 1.0 for x in who):
+                            el.style.color = "#1f6fd0"  # only one of two note sources wrote this note
+                        elif marks and any(x.conf < 0.5 for x in who):
+                            el.style.color = "#d00000"  # the checks disagree about who plays it
+                    el.quarterLength = v
+                    part.insert(offset, el)
+                    offset += v
+            at = start + length
+        measured = part.makeMeasures()
         # print an accidental only where the key signature and the bar so far do not already say it
         makeNotation.makeAccidentalsInMeasureStream(measured, overrideStatus=True)
         score.insert(0, measured)
     score.write("musicxml", fp=str(path))
     changes = [(b + 1, k) for b, k in enumerate(keys) if b == 0 or keys[b - 1] != k]
-    out = {"time_signature": signature, "beats_per_bar": per_bar, "beat_divides_in": division, "note_starts_at_thirds_and_halves_of_a_beat": [thirds, halves], "finest_note_value": "sixteenth" if grid > division else "eighth", "share_of_starts_between_eighths": round(between, 2), "bars": n_bars, "tempo_bpm": round(bpm, 1), "key_signatures_from_bar": changes}
-    out.update({k: found[k] for k in ("pulse_sec", "marks_added", "pulses_between_first_beats") if k in found})
+    out = {"time_signature": signature, "beats_per_bar": per_bar, "beat_divides_in": division, "misfit_of_note_starts_to_quarters_and_to_sixths_of_a_beat": [quarters_misfit, sixths_misfit], "finest_note_value": "sixteenth" if grid > division else "eighth", "share_of_starts_between_eighths": round(between, 2), "bars": n_bars, "tempo_bpm": round(bpm, 1), "key_signatures_from_bar": changes}
+    out.update({k: found[k] for k in ("pulse_sec", "marks_added", "pulses_between_first_beats", "taps") if k in found})
     return out

@@ -539,7 +539,7 @@ def main():
     ap.add_argument("--drop-blips", action="store_true", help="remove short notes on an overtone of a louder note (also hides some real octave doublings)")
     ap.add_argument("--drop-overtones", action="store_true", help="remove quiet notes an octave above a louder one (also removes real octave doublings)")
     ap.add_argument("--frame", type=float, default=0.3)
-    ap.add_argument("--beats", default=None, help="beats and first-beats-of-the-bar from scripts/run_beats.py (a .json file); without it the plain beat finder is used and four beats to the bar are assumed")
+    ap.add_argument("--beats", default=None, help="beats and first-beats-of-the-bar as a .json file: a person's taps from scripts/tap_along.html, or a beat tracker's marks from scripts/run_beats.py; without it the plain beat finder is used and four beats to the bar are assumed")
     ap.add_argument("--key-change-sec", type=float, default=4.0, help="how many seconds of out-of-key music a change of key signature must save; raise it to keep one signature through passing modulations")
     ap.add_argument("--title", default=None)
     args = ap.parse_args()
@@ -675,18 +675,18 @@ def main():
     # the score: score.musicxml to play from, duet.musicxml the same with the doubted notes coloured
     import score as score_writer
 
-    score_beats, downbeats = beats, None
+    score_beats, downbeats, tapped = beats, None, False
     if args.beats:
         found = json.loads(Path(args.beats).read_text())
-        score_beats, downbeats = np.array(found["beats"]), np.array(found["downbeats"])
+        score_beats, downbeats, tapped = np.array(found["beats"]), np.array(found["downbeats"]), found.get("source") == "taps"
     staves = [(names[0], "treble", A, True), (names[1], "treble", B, True)]
     # a handful of stray notes on another instrument's track is not an accompaniment
     if len(accompaniment) >= max(30, 0.03 * (len(A) + len(B) + len(accompaniment))):
         left, right = split_hands(accompaniment)
         staves += [("Accompaniment, right hand", "treble", right, False), ("Accompaniment, left hand", "bass", left, False)]
-    report["score"] = score_writer.write(out / "score.musicxml", staves, score_beats, downbeats, key_change_sec=args.key_change_sec, title=args.title)
-    report["score"]["beats_from"] = "beat tracker" if args.beats else "plain beat finder, four beats to the bar assumed"
-    score_writer.write(out / "duet.musicxml", staves, score_beats, downbeats, key_change_sec=args.key_change_sec, marks=True, title=args.title)
+    report["score"] = score_writer.write(out / "score.musicxml", staves, score_beats, downbeats, key_change_sec=args.key_change_sec, title=args.title, taps=tapped)
+    report["score"]["beats_from"] = found.get("described_as", "a person's taps") if tapped else "beat tracker" if args.beats else "plain beat finder, four beats to the bar assumed"
+    score_writer.write(out / "duet.musicxml", staves, score_beats, downbeats, key_change_sec=args.key_change_sec, marks=True, title=args.title, taps=tapped)
     (out / "report.json").write_text(json.dumps(report, indent=1))
     print(json.dumps(report["score"], indent=1))
 
