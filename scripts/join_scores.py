@@ -5,7 +5,9 @@ that follows), each written at its own nominal tempo, while the recording plays 
 go. The files are laid end to end; with --audio, the length of each file after the first is
 chosen, relative to the first, as the one at which the whole fits the recording best (the
 fit is the layout cost of eval_score.layout_with_repeats on notes heard by the built-in
-detector).
+detector, with the files moved to the recording's pitch first: an edition printed an octave
+away, or a recording at Baroque pitch, would otherwise fit no length better than another).
+The lengths chosen are kept in joined.json beside the key, for scripts/score_metre.py.
 
 usage: python -I scripts/join_scores.py <out.mid> --names "Violin,Piano right hand,Piano left hand"
            <in1.mid> [<in2.mid> ...] [--audio recording.wav]
@@ -13,6 +15,7 @@ The names are given to each file's tracks in order; a name containing "piano" is
 piano track, anything else as a violin track.
 """
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -20,6 +23,7 @@ import pretty_midi
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import amt  # noqa: E402
+import eval_ensemble  # noqa: E402
 import eval_score  # noqa: E402
 
 RATIOS = tuple(round(2 ** (k / 2), 3) for k in range(-6, 7))  # 1/8 to 8 in steps of the square root of two
@@ -56,11 +60,13 @@ def main():
         if not args.audio:
             sys.exit("several score files need --audio to set their lengths against each other")
         heard = [(n.start, n.end, n.pitch) for n in amt.poly_notes(args.audio, fmin=60.0, fmax=4200.0, min_ms=58)]
+        shift, fit, _ = eval_ensemble.find_transposition(list(zip(names, joined(files, scales))), heard)
+        print("fitted %d semitones from the files' pitch (%.0f%% of the pitches then match)" % (shift, 100 * fit))
         for k in range(1, len(files)):
             costs = {}
             for r in RATIOS:
                 trial = scales[:k] + [r] + scales[k + 1 :]
-                _, costs[r] = eval_score.layout_with_repeats([n for t in joined(files, trial) for n in t], heard)
+                _, costs[r] = eval_score.layout_with_repeats([(s, e, p + shift) for t in joined(files, trial) for s, e, p in t], heard)
             scales[k] = min(costs, key=costs.get)
             print("file %d: length relative to the first x%s (fit by length: %s)" % (k + 1, scales[k], {r: round(c, 3) for r, c in costs.items()}))
     pm = pretty_midi.PrettyMIDI(initial_tempo=60)
@@ -70,6 +76,7 @@ def main():
         pm.instruments.append(inst)
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     pm.write(args.out)
+    Path(args.out).with_name("joined.json").write_text(json.dumps({"files": [Path(f).name for f in args.inputs], "lengths_relative_to_the_first": scales}, indent=1))
     print("wrote", args.out, {name: len(notes) for name, notes in zip(names, joined(files, scales))})
 
 

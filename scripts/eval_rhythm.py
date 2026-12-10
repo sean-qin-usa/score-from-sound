@@ -18,10 +18,12 @@ written values by the one factor that makes the spacings agree best; the factor 
 
 Each is given twice: with the beats a beat tracker found, and with the printed score's own
 beats and bar lines laid onto the recording, which is what a person tapping along supplies.
-The second says how good the rules for note values are once the beats are right.
+The second says how good the rules for note values are once the beats are right. For the
+tracker's beats the report also says how the written bar lines sit against the printed ones
+(bar_lines): bars cut in half are a different thing from bar lines in the wrong places.
 
 usage: python -I scripts/eval_rhythm.py <score.mid> <recording> <model.mid> [--beats beats.json]
-           [--strings N] [--tol 0.3] [--transpose auto] [--out report.json]
+           [--strings N] [--tol 0.3] [--transpose auto] [--movements] [--out report.json]
 """
 import argparse
 import json
@@ -93,8 +95,13 @@ def beats_of_the_score(truth, metre, notes, tol=0.3):
     Each transcribed note that is a note of the score says when its printed moment sounds
     (the transcription's own time is used, as a person taps to what is heard; the time the
     score was stretched to is off by a few hundredths of a second, which at a fast tempo is
-    a quarter of a sixteenth). Where the player repeats or skips (the printed position jumps
-    while the recording runs on), each stretch is done on its own."""
+    a quarter of a sixteenth). The moments are evened out over the six printed positions on
+    either side that lie within a quarter note, so that one late note does not move a beat;
+    in slow music with a note or two to the beat that leaves each beat where its own note
+    sounds, as a tap would be (evening out over the nearest positions however far apart put
+    the beats of a freely played Gymnopédie a tenth of a second from its notes, and the page
+    came out in thirty-seconds). Where the player repeats or skips (the printed position
+    jumps while the recording runs on), each stretch is done on its own."""
     pts = sorted((notes[j].start, truth[i]["q"]) for i, j in pair(truth, notes, tol))
     runs, cur = [], [pts[0]]
     for a, b in zip(pts, pts[1:]):
@@ -109,7 +116,8 @@ def beats_of_the_score(truth, metre, notes, tol=0.3):
             continue
         qs = np.array(sorted({q for _, q in run}))
         ts = np.array([np.median([t for t, q in run if q == x]) for x in qs])
-        ts = np.maximum.accumulate([np.polyval(np.polyfit(qs[max(0, i - 6) : i + 7], ts[max(0, i - 6) : i + 7], 1), qs[i]) if len(qs[max(0, i - 6) : i + 7]) > 2 else ts[i] for i in range(len(qs))])
+        near = [np.flatnonzero(np.abs(qs[max(0, i - 6) : i + 7] - qs[i]) <= 1.0) + max(0, i - 6) for i in range(len(qs))]
+        ts = np.maximum.accumulate([np.polyval(np.polyfit(qs[w], ts[w], 1), qs[i]) if len(w) > 2 else ts[i] for i, w in enumerate(near)])
         lines = metre.bar_starts(qs[0] - 8.0, qs[-1] + 8.0)
         for a in lines:
             _, bar, beat, _, _ = metre.place(a + 1e-3)
@@ -123,6 +131,46 @@ def beats_of_the_score(truth, metre, notes, tol=0.3):
                     if k == 0:
                         bars.append(t)
     return np.array(beats), np.array(bars)
+
+
+def bar_lines(plan, beats, bars):
+    """How the written bars sit against the printed ones (both on the recording's clock).
+
+    A page whose bars are the printed bars cut in half is easy to read and one whose bar lines
+    fall anywhere is not, yet both put few notes in the printed place in the bar. So: how
+    many printed bar lines have a written bar line on them, how many written bar lines are on
+    a printed one, and how many printed beats and bars go into a written one (0.5: the
+    written one is half as long). A line counts as on another within a quarter of a printed
+    beat."""
+    idx = plan["origin"] + np.array(plan["bar_lines"])
+    marks = np.asarray(plan["beats"], float)
+    written = np.interp(idx[(idx >= 0) & (idx < len(marks))], np.arange(len(marks)), marks)
+    tol = 0.25 * float(np.median(np.diff(beats)))
+
+    def on(a, b):
+        b = np.sort(b)
+        i = np.clip(np.searchsorted(b, a), 1, len(b) - 1)
+        return float(np.mean(np.minimum(np.abs(a - b[i - 1]), np.abs(a - b[i])) <= tol))
+
+    def inside(longer, shorter):
+        counts = [int(np.sum((shorter >= a - 1e-3) & (shorter < b - 1e-3))) for a, b in zip(longer, longer[1:])]
+        return float(np.median([c for c in counts if c] or [0]))
+
+    def per(w, p):
+        n = inside(w, p)
+        if n > 1:
+            return n
+        m = inside(p, w)
+        return round(1.0 / m, 3) if m > 1 else n
+
+    if len(written) < 3 or len(bars) < 3:
+        return {}
+    return {
+        "printed_bar_lines_with_a_written_bar_line": round(on(bars, written), 3),
+        "written_bar_lines_on_a_printed_bar_line": round(on(written, bars), 3),
+        "printed_beats_in_a_written_beat": per(marks, beats),
+        "printed_bars_in_a_written_bar": per(written, bars),
+    }
 
 
 def written_rows(plan):
@@ -205,6 +253,7 @@ def main():
     ap.add_argument("--tol", type=float, default=0.3)
     ap.add_argument("--transpose", default="auto")
     ap.add_argument("--out", default=None)
+    ap.add_argument("--movements", action="store_true", help="the recording holds several movements, one for each entry of the key's time signatures: judge each as a piece of its own")
     ap.add_argument("--keep-truth", default=None, help="a .json file to keep the score laid on the recording in, so that a second run need not line it up again")
     args = ap.parse_args()
 
@@ -219,16 +268,35 @@ def main():
             Path(args.keep_truth).write_text(json.dumps(truth))
     with_places(truth, metre)
     staves, decided = ensemble.staves(args.model_notes, args.audio, args.strings)
-    report = {"score_notes_played": len(truth), "staves": decided["staves"], "beats": {}}
+    report = {"score_notes_played": len(truth), "staves": decided["staves"]}
+    found = json.loads(Path(args.beats).read_text()) if args.beats else None
 
-    beats, bars = beats_of_the_score(truth, metre, [n for _, _, notes, _ in staves for n in notes], args.tol)
-    report["printed_beats_laid_on_the_recording"] = {"beats": len(beats), "bars": len(bars)}
-    plan = score.plan(staves, beats, bars, taps=True)
-    report["beats"]["as_tapped_from_the_printed_score"] = compare(truth, plan, args.tol)
-    if args.beats:
-        found = json.loads(Path(args.beats).read_text())
-        plan = score.plan(staves, np.array(found["beats"]), np.array(found["downbeats"]))
-        report["beats"]["beat_tracker"] = compare(truth, plan, args.tol)
+    def judged(truth, staves, lo=-np.inf, hi=np.inf):
+        """The two comparisons for the stretch of the recording from lo to hi seconds."""
+        out = {}
+        beats, bars = beats_of_the_score(truth, metre, [n for _, _, notes, _ in staves for n in notes], args.tol)
+        out["printed_beats_laid_on_the_recording"] = {"beats": len(beats), "bars": len(bars)}
+        plan = score.plan(staves, beats, bars, taps=True)
+        out["as_tapped_from_the_printed_score"] = compare(truth, plan, args.tol)
+        if found:
+            marks, firsts = (np.array([x for x in found[k] if lo <= x < hi]) for k in ("beats", "downbeats"))
+            plan = score.plan(staves, marks, firsts)
+            out["beat_tracker"] = {**compare(truth, plan, args.tol), "bar_lines": bar_lines(plan, beats, bars)}
+        return out
+
+    if args.movements:  # each entry of the key's time signatures begins a movement, judged as a piece of its own
+        starts = [s[0] for s in metre.signatures] + [np.inf]
+        groups = [[r for r in truth if a <= r["q"] < b] for a, b in zip(starts, starts[1:])]
+        cuts = [-np.inf] + [0.5 * (max(r["end"] for r in g) + min(r["start"] for r in h)) for g, h in zip(groups, groups[1:])] + [np.inf]
+        report["movements"] = {}
+        for k, g in enumerate(groups):
+            lo, hi = cuts[k], cuts[k + 1]
+            inside = [(name, clef, [n for n in notes if lo <= n.start < hi], one) for name, clef, notes, one in staves]
+            report["movements"]["%d (%s)" % (k + 1, metre.signatures[k][3])] = {"from_sec": None if k == 0 else round(lo, 1), "score_notes_played": len(g), **judged(g, inside, lo, hi)}
+    else:
+        both = judged(truth, staves)
+        report["printed_beats_laid_on_the_recording"] = both.pop("printed_beats_laid_on_the_recording")
+        report["beats"] = both
     text = json.dumps(report, indent=1)
     print(text)
     if args.out:

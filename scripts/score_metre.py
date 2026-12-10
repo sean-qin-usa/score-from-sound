@@ -16,7 +16,8 @@ do not always carry them (and never say where the first full bar begins).
 usage: python -I scripts/score_metre.py <score.mid> --signatures 0:4/4 [--quarter-sec 1.0]
        python -I scripts/score_metre.py <score.mid> --signatures 0:2/4 98:3/4 --from intro.mid allegro.mid
 With --from, the quarter notes are read from the published files the key was joined from
-(their own tempo marks), each fitted to the stretch of the key it became.
+(their own tempo marks), each fitted to the stretch of the key it became (for three files or
+more, the stretches are read from the joined.json that scripts/join_scores.py leaves).
 """
 import argparse
 import json
@@ -85,9 +86,14 @@ def main():
     if args.sources:
         files = [pretty_midi.PrettyMIDI(f) for f in args.sources]
         ends = [max(n.end for i in pm.instruments for n in i.notes) for pm in files]
-        if len(files) > 2:
-            sys.exit("more than two source files: their lengths in the key cannot be told apart")
         scales = [1.0] + ([(end - ends[0]) / ends[1]] if len(files) == 2 else [])
+        if len(files) > 2:  # the length each file was given cannot be told from the key alone
+            kept = Path(args.score).with_name("joined.json")
+            if not kept.exists():
+                sys.exit("more than two source files: their lengths in the key are read from joined.json, which scripts/join_scores.py writes beside it")
+            scales = json.loads(kept.read_text())["lengths_relative_to_the_first"]
+            if len(scales) != len(files) or abs(sum(e * k for e, k in zip(ends, scales)) - end) > 0.5:
+                sys.exit("joined.json does not describe these source files")
         pairs, at, q0, file_starts = [], 0.0, 0.0, []
         for pm, e, k in zip(files, ends, scales):
             file_starts.append(q0)

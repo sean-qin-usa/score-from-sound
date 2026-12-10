@@ -82,7 +82,7 @@ def steady_pulse(beats):
     return np.array(out), period, int(counts.sum() - len(counts)), np.r_[0, np.cumsum(counts)]
 
 
-def follow_bars(n_beats, first_beats, per_bar, change_cost=4.0):
+def follow_bars(n_beats, first_beats, per_bar, change_cost=4.0, accent=None, accent_cost=0.5):
     """Bar lines that follow a tracker's first-beats-of-the-bar through the piece.
 
     Counting `per_bar` beats from one starting point fails as soon as the pulse gains or
@@ -91,13 +91,20 @@ def follow_bars(n_beats, first_beats, per_bar, change_cost=4.0):
     bar). So the bars may shift: at every beat the bar lines are in one of `per_bar` positions,
     a first-beat mark that is not on a bar line costs 1, and moving the bar lines costs
     `change_cost`, so they move only when four marks in a row say so. Where they move there is
-    one bar of another length. Returns the indices of the beats that begin a bar."""
+    one bar of another length.
+
+    A tracker that marks every second beat of a bar of four says nothing about which of the
+    two begins the bar. `accent` (0 to 1 for each beat, see `accents`) settles that: an
+    accented beat that is not on a bar line costs up to `accent_cost`, half of what a
+    first-beat mark costs, so the marks decide wherever they have a say.
+    Returns the indices of the beats that begin a bar."""
     marked = np.zeros(n_beats, bool)
     marked[np.asarray(first_beats, int)] = True
+    weight = np.zeros(n_beats) if accent is None else accent_cost * np.asarray(accent, float)
     cost = np.zeros((n_beats, per_bar))
     back = np.zeros((n_beats, per_bar), int)
     for i in range(n_beats):
-        here = np.array([float(marked[i] and i % per_bar != ph) for ph in range(per_bar)])
+        here = np.array([(float(marked[i]) + weight[i]) * (i % per_bar != ph) for ph in range(per_bar)])
         if i == 0:
             cost[i] = here
             continue
@@ -112,17 +119,102 @@ def follow_bars(n_beats, first_beats, per_bar, change_cost=4.0):
     return np.flatnonzero(np.arange(n_beats) % per_bar == phase)
 
 
-def metre(marks, downbeats):
+LAGS = (2, 3, 4, 6, 8, 9, 12)
+CLEARLY = 0.03  # how much more alike the beats must be at one spacing than at another to say so
+
+
+def pattern_repeats(notes, beats, slots=12):
+    """How alike the note starts of one beat are to those of the beat 2, 3, 4, 6, 8, 9 and 12
+    beats later (a correlation, 1 for identical).
+
+    Music repeats its rhythm bar by bar and, inside the bar, beat group by beat group: a
+    siciliano's long-short-long comes back every three eighths, an Alberti bass every two or
+    four. Each beat is described by where in it notes start (twelve slots, so that halves,
+    thirds and quarters of a beat all have their own) and how long those notes are (a long
+    note counts for more, up to two beats). Returns {lag: correlation}."""
+    x = np.asarray(amt.to_beats(np.array([n.start for n in notes]), beats))
+    y = np.asarray(amt.to_beats(np.array([n.end for n in notes]), beats))
+    k = np.floor(x * slots + 0.5).astype(int)
+    ok = (k >= 0) & (k < (len(beats) - 1) * slots)
+    f = np.zeros(max(len(beats) - 1, 1) * slots)
+    np.add.at(f, k[ok], np.minimum(y - x, 2.0)[ok] + 0.25)
+    f = f.reshape(-1, slots)
+    f = f - f.mean(axis=0)
+    out = {}
+    for lag in LAGS:
+        a, b = f[:-lag], f[lag:]
+        out[lag] = float((a * b).sum() / np.sqrt((a * a).sum() * (b * b).sum() + 1e-9)) if len(f) > 2 * lag else 0.0
+    return out
+
+
+def accents(notes, beats, longest):
+    """How much each beat sounds like the first of a bar, 0 to 1, from three things a bar's
+    first beat tends to have: the longest note that starts on it (as a share of `longest`
+    beats), the lowest (how far below the piece's middle, up to two octaves), and new harmony
+    (pitch classes that start in the beat and were not played in the beat before, up to
+    four). The three are averaged."""
+    x = np.asarray(amt.to_beats(np.array([n.start for n in notes]), beats))
+    y = np.asarray(amt.to_beats(np.array([n.end for n in notes]), beats))
+    pitch = np.array([n.pitch for n in notes])
+    k = np.round(x).astype(int)
+    on = (np.abs(x - k) < 0.17) & (k >= 0) & (k < len(beats))
+    long = np.zeros(len(beats))
+    np.maximum.at(long, k[on], np.minimum(y - x, longest)[on] / longest)
+    low = np.zeros(len(beats))
+    np.maximum.at(low, k[on], np.clip(np.median(pitch) - pitch[on], 0.0, 24.0) / 24.0)
+    inside = np.floor(x + 0.17).astype(int)
+    classes = [set() for _ in beats]
+    for b, q in zip(inside, pitch):
+        if 0 <= b < len(beats):
+            classes[b].add(int(q) % 12)
+    fresh = np.array([min(len(classes[i] - classes[i - 1]), 4) / 4.0 if i else 0.0 for i in range(len(beats))])
+    return (long + low + fresh) / 3.0
+
+
+def clear_start(bars, firsts, accent, step, clearly=0.15):
+    """Whether the bars found begin where bars begin, or could as well begin `step` beats
+    (or a multiple of it) later. They are clear when twice as many of the tracker's
+    first-beats fall on them as on any other placing, or when the beats they start on are
+    accented at least 15% more than those of any other placing and the tracker does not say
+    otherwise."""
+    bars = np.asarray(bars, int)
+    usual = int(np.bincount(np.diff(bars)).argmax()) if len(bars) > 1 else step
+    marked = np.zeros(len(accent), bool)
+    marked[np.asarray(firsts, int)] = True
+    others = [np.clip(bars + s, 0, len(accent) - 1) for s in range(step, usual, step)]
+    if not others:
+        return True
+    on, off = int(marked[bars].sum()), max(int(marked[o].sum()) for o in others)
+    here, there = float(accent[bars].mean()), max(float(accent[o].mean()) for o in others)
+    return (on >= 8 and on >= 2 * off) or (here > 0 and here - there >= clearly * here and on >= 0.8 * off)
+
+
+def metre(marks, downbeats, notes=None):
     """Beats, beats per bar and where bars start, from a tracker's marks and its first-beats.
 
     The marks are first made into a steady pulse. If the tracker itself mostly marked every
     second or third of those pulses, that spacing is the beat and the pulse was its
-    subdivision. The tracker's first-beats-of-the-bar then say how beats group: the spacings
-    between them are mostly twos and fours or mostly threes and sixes. Threes mean a beat of
-    three pulses (6/8, 9/8, 12/8) when such a beat lasts between 0.4 and 1.3 seconds, else
-    three beats to the bar; twos mean two or four beats to the bar, four when spacings of four
-    are at least half as common as spacings of two. A pulse faster than 0.4 seconds in twos is
-    taken as half a beat. The bar lines then follow the first-beats (follow_bars).
+    subdivision.
+
+    How the beats group is then read from the notes where there are notes to read
+    (`pattern_repeats`): in threes when the rhythm comes back more alike three (or nine)
+    beats later than two or four beats later, else in twos. A tracker's first-beats were the
+    only evidence before, and on slow music in three they come every second beat as often
+    as every third. Without notes the first-beats decide as before: mostly twos and fours,
+    or mostly threes and sixes.
+
+    In threes, three pulses make one beat that divides in three (6/8, 9/8, 12/8) when such a
+    beat lasts between 0.4 and 1.3 seconds, two, three or four of them to the bar, whichever
+    spacing the rhythm repeats at best (four only if clearly better than two). When the
+    pulse is slower than that, the bar is three pulses (3/4) unless the rhythm repeats
+    clearly better every six or nine pulses, which is a slow 6/8 or 9/8 with the pulse as
+    its eighth. In twos, a pulse faster than 0.4 seconds is half a beat, and there are four
+    beats to the bar when the tracker's first-beats are four apart at least half as often
+    as two apart, or when the rhythm repeats clearly better every four beats than every
+    two. The bar lines then follow the first-beats (follow_bars), and where those leave it
+    open, the beats that sound like the first of a bar (accents). A bar longer than the
+    grouping needs (four beats and not two, two or three beats of three and not one) is
+    kept only where it is clear which beat begins it (clear_start).
     Returns a dict: beats (times), per_bar, bar_starts (indices of the beats that begin a
     bar), division (3 when the beat is known to divide in three, else None), and what was found."""
     pulse, period, added, own = steady_pulse(marks)
@@ -136,21 +228,50 @@ def metre(marks, downbeats):
     count = lambda n: int(np.sum(gaps == n))
     threes = count(3) + count(6) + count(9) + count(12)
     twos = count(2) + count(4) + count(8)
-    if len(idx) and threes > twos:
-        if 0.4 <= 3 * period <= 1.3:
-            k, division = 3, 3
+    rep = pattern_repeats(notes, pulse) if notes is not None and len(notes) >= 40 and len(pulse) > 30 else None
+    in_three = max(rep[3], rep[9]) > max(rep[2], rep[4]) if rep else bool(len(idx)) and threes > twos
+    if in_three:
+        compound = 0.4 <= 3 * period <= 1.3
+        if rep:
+            if compound:
+                per_bar = 3 if rep[9] > max(rep[6], rep[12]) else 4 if rep[12] > rep[6] + CLEARLY else 2
+            else:
+                per_bar = 3 if rep[9] > max(rep[3], rep[6]) + CLEARLY else 2 if rep[6] > rep[3] + CLEARLY else 1
+                compound = per_bar > 1
+        else:
             per_bar = max((n for n in (2, 3, 4) if count(3 * n) >= 0.5 * max(count(6), count(9), count(12), 1)), default=2)
+        if compound:
+            k, division = 3, 3
         else:
             k, division, per_bar = 1, None, 3
     else:
         k, division = (2, None) if period < 0.4 else (1, None)
         four = count(4 * k) >= 0.5 * count(2 * k) if len(idx) else True
+        if rep and not four:
+            four = rep[4 * k] > rep[2 * k] + CLEARLY
         per_bar = 4 if four else 2
     start = int(np.bincount(idx % k, minlength=k).argmax()) if len(idx) else 0
     beats = pulse[start::k]
     firsts = np.unique([int(np.argmin(np.abs(beats - d))) for d in downbeats]) if len(idx) else np.array([], int)
-    bars = follow_bars(len(beats), firsts, per_bar) if len(firsts) else np.arange(0, len(beats), per_bar)
-    return {"beats": beats, "per_bar": per_bar, "phase": int(bars[0]) % per_bar, "bar_starts": bars, "division": division, "pulse_sec": round(period, 3), "marks_added": added, "tracker_marked_every": usual, "pulses_between_first_beats": {int(n): count(n) for n in sorted(set(gaps.tolist()))}}
+    if not len(firsts):
+        bars = np.arange(0, len(beats), per_bar)
+    elif not rep:
+        bars = follow_bars(len(beats), firsts, per_bar)
+    else:
+        # the shortest bar the grouping allows: one beat of three, three beats, or two beats.
+        # A longer bar that begins on the wrong beat puts every note in the wrong place, and a
+        # bar cut in half only reads as a different time signature, so the longer bar is
+        # written only where it is clear which beat it begins on (clear_start)
+        unit = 1 if division == 3 else 3 if in_three else 2
+        accent = accents(notes, beats, per_bar)
+        bars = follow_bars(len(beats), firsts, per_bar, accent=accent)
+        if per_bar > unit and not clear_start(bars, firsts, accent, unit):
+            per_bar = unit
+            bars = follow_bars(len(beats), firsts, per_bar, accent=accents(notes, beats, per_bar))
+    found = {"beats": beats, "per_bar": per_bar, "phase": int(bars[0]) % per_bar, "bar_starts": bars, "division": division, "pulse_sec": round(period, 3), "marks_added": added, "tracker_marked_every": usual, "pulses_between_first_beats": {int(n): count(n) for n in sorted(set(gaps.tolist()))}}
+    if rep:
+        found["rhythm_repeats_after_pulses"] = {int(n): round(v, 2) for n, v in rep.items()}
+    return found
 
 
 def from_taps(taps, bar_taps):
@@ -348,7 +469,7 @@ def plan(parts, beats, downbeats=None, key_change_sec=4.0, taps=False, **grid_op
     if taps:
         found = from_taps(beats, [] if downbeats is None else downbeats)
     elif downbeats is not None:
-        found = metre(np.asarray(beats, float), np.asarray(downbeats, float))
+        found = metre(np.asarray(beats, float), np.asarray(downbeats, float), [n for _, _, notes, _ in parts for n in notes])
     else:
         found = {"beats": np.asarray(beats, float), "per_bar": 4, "phase": 0, "division": None}
     beats, per_bar, phase = found["beats"], found["per_bar"], found["phase"]
@@ -391,7 +512,7 @@ def plan(parts, beats, downbeats=None, key_change_sec=4.0, taps=False, **grid_op
     changes = [(b + 1, k) for b, k in enumerate(keys) if b == 0 or keys[b - 1] != k]
     odd = [(b + 1, x) for b, x in enumerate(signatures) if x != signature and (b == 0 or signatures[b - 1] != x)]
     report = {"time_signature": signature, "bars_in_another_time_signature": {"bars": sum(x != signature for x in signatures), "first_of_each_run": odd[:12]}, "beats_per_bar": per_bar, "beat_divides_in": division, "cost_of_describing_the_note_starts_in_two_and_in_three": [fit_two, fit_three], "timing_scatter_sec": sigma, "bars_by_finest_note_value": finest, "bars": n_bars, "tempo_bpm": round(bpm, 1), "key_signatures_from_bar": changes}
-    report.update({k: found[k] for k in ("pulse_sec", "marks_added", "tracker_marked_every", "pulses_between_first_beats", "taps") if k in found})
+    report.update({k: found[k] for k in ("pulse_sec", "marks_added", "tracker_marked_every", "pulses_between_first_beats", "rhythm_repeats_after_pulses", "taps") if k in found})
     return {"signature": signature, "per_bar": per_bar, "division": division, "grid": UNIT, "grids": grids, "quarters_per_beat": ql, "bars": n_bars, "bar_lines": lines, "signatures": signatures, "keys": keys, "bpm": bpm, "beats": beats, "origin": origin, "parts": laid, "report": report}
 
 
