@@ -65,7 +65,7 @@
 <main>
   <header>
     <h1>Tap Along</h1>
-    <p class="lede">Tap the beat while a recording plays. The taps become the bar lines of its score.</p>
+    <p class="lede">Mark beats and bar lines as you listen, then save the timing for your score.</p>
   </header>
 
   <section aria-labelledby="h-load">
@@ -81,7 +81,7 @@
       <button id="play" disabled>Play</button>
       <label for="speed" class="note">Speed</label>
       <select id="speed"><option value="1">Full</option><option value="0.75">Three quarters</option><option value="0.5">Half</option></select>
-      <button id="back" disabled>Back 5 seconds and tap again</button>
+      <button id="back" disabled>Redo last 5 seconds</button>
       <button id="undo" disabled>Remove last tap</button>
     </div>
     <div class="row">
@@ -97,20 +97,20 @@
     <div class="stats">
       <div class="stat"><b id="sBeats">0</b><span>beats tapped</span></div>
       <div class="stat"><b id="sBars">0</b><span>bars marked</span></div>
-      <div class="stat"><b id="sPer">–</b><span>beats per bar, most often</span></div>
-      <div class="stat"><b id="sTempo">–</b><span>beats per minute, lately</span></div>
+      <div class="stat"><b id="sPer">–</b><span>typical beats per bar</span></div>
+      <div class="stat"><b id="sTempo">–</b><span>recent tempo (BPM)</span></div>
     </div>
-    <p class="note">Tap the beat you would conduct. In a slow 6/8 that is two taps to the bar, not six. A tap a little early or late does no harm. After a missed one, go back five seconds and tap that stretch again. <kbd>P</kbd> plays and pauses, <kbd>Backspace</kbd> removes the last tap.</p>
+    <p class="note">Tap the pulse you would conduct. For 6/8 in two, press Enter on the first dotted quarter and Space on the second. If you lose the beat, use “Redo last 5 seconds” to try that passage again. <kbd>P</kbd> plays and pauses, <kbd>Backspace</kbd> removes the last tap.</p>
   </section>
 
   <section aria-labelledby="h-out">
-    <h2 id="h-out">3. Hand the taps over</h2>
+    <h2 id="h-out">3. Save the beat map</h2>
     <textarea id="out" readonly aria-label="The taps as text">{"source": "taps", "beats": [], "downbeats": []}</textarea>
     <div class="row">
       <button id="copy" disabled>Copy the taps</button>
       <span id="copied" class="note" role="status"></span>
     </div>
-    <p class="note">Paste them into the chat, or save them as <kbd>taps.json</kbd> and pass that file to the score tool with <kbd>--beats</kbd>.</p>
+    <p class="note">Save the copied text as <kbd>taps.json</kbd> and add <kbd>--beats taps.json</kbd> to your duet or ensemble command.</p>
   </section>
 </main>
 <script>
