@@ -1,25 +1,77 @@
-# score-from-sound
+# From a recording to a draft score
 
-Turn a recording into a draft score. The tools here split a song into stems, write down the notes in each one, and export MIDI and MusicXML that open in MuseScore, so that arranging or learning a piece, whether for a string duo, a quartet, a piano or a vocal group, starts from a draft instead of a blank page.
+When two violins cross, it's easy to hear both notes and still give each player the wrong one. I built this project to get a first draft into MuseScore and to make those mistakes easier to hear.
 
-There are two paths, because two kinds of recording fail in different ways. A pop song can be pulled apart by timbre (voice, bass, drums, everything else) and each stem transcribed on its own. A duet of two violins cannot, since the separation models rely on the instruments sounding different; there the notes are transcribed from the mix and divided into two parts afterwards.
+For a duet, the program transcribes the mix and divides the notes between the two parts. For a song, it separates the lead voice, backing vocals and instruments before transcribing them. The output includes MIDI to listen to and MusicXML to edit.
 
-## How well it works
+## Try a recording
 
-The duet path is scored against nine two-violin recordings from the [URMP dataset](https://labsites.rochester.edu/air/projects/URMP.html), which come with hand-checked annotations for every note of every player: 4,318 notes in total.
+Use Python 3.10. The separation models download on the first run and take several gigabytes. I used a GPU with about 8 GB of memory.
 
-| | |
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+```
+
+### Two violins
+
+```bash
+python -I scripts/duet.py path/to/duet.wav out/my_duet
+```
+
+Open `out/my_duet/score.musicxml` to play through the parts. For editing, start with `duet.musicxml`, which marks uncertain notes in color. Listen to `check_parts.wav` on headphones to hear one violin in each ear. If a line jumps between players, compare `check_duet.wav` with the score. It plays the original on the left and the transcription on the right.
+
+If you know the second violin plays alone for the first 13 seconds, add `--solo 0-13:2`. Try `--roles` for a passage where one player holds long notes while the other moves.
+
+### A song with vocals
+
+```bash
+scripts/run_pop.sh path/to/song.wav my_song
+```
+
+Look in `out/my_song/` for the stems, a tempo-aligned MIDI file, a score for lead voice, backing vocals and bass, a chord chart and a report. Use a recording you have permission to transcribe.
+
+### Violin and piano, solo piano or string ensemble
+
+The [YourMT3+ wrapper](scripts/run_yourmt3.py) needs the model's inference code and checkpoint in `tools/yourmt3/` and its own environment in `.venv_mt3`. Those files are separate from the base installation.
+
+```bash
+.venv_mt3/bin/python scripts/run_yourmt3.py path/to/sonata.wav out/my_sonata/model.mid
+python -I scripts/ensemble.py path/to/sonata.wav out/my_sonata/model.mid out/my_sonata --strings 1
+scripts/render_score.sh out/my_sonata/score.musicxml
+```
+
+This example uses one violin. The last step needs MuseScore and produces a PDF. For a performance with a lot of rubato, open [tap_along.html](scripts/tap_along.html) locally and tap the beat as you listen. Save the result as `taps.json` and add `--beats taps.json` to the ensemble command.
+
+## How often does it get the notes right?
+
+I compared the duet transcription with 4,318 annotated notes from nine two-violin recordings in [URMP](https://labsites.rochester.edu/air/projects/URMP.html).
+
+| Measure | Rate |
 |---|---|
-| Real notes found | **89.9%** |
-| Written notes that are real | **88.1%** |
-| Found notes placed in the right player's part | **84.2%** |
+| Real notes found | 89.9% |
+| Written notes that are real | 88.1% |
+| Found notes placed in the right player's part | 84.2% |
 | Fast notes (under 0.15 s) found | 81.6% |
 | Upper note found when the violins play in octaves | 73.4% |
 | Notes 10 dB or more quieter than the other violin found | 84.5% |
 
+A missed note and a note on the wrong staff are different problems. The detector found nearly nine notes in ten. Of the notes it found, about one in six went to the wrong player. Quiet passages, fast runs and octave doublings are worth checking by ear.
+
+Some settings came from these same pieces. YourMT3+ also trained on URMP. The separate tests below use published scores and other recordings to see how well the methods transfer.
+
+## Listening tests and experiments
+
+<details>
+<summary>How the detector distinguishes a sustained note from a repeated note</summary>
+
 The detector tends to write one held note as two or three, and on these pieces a back-to-back pair of the same pitch is a real repeated note about as often as it is a continuation, so merging them blindly costs 17 points of notes found. The recording settles it instead: at a real attack the level of that pitch jumps by a median of 6.8 dB and dips by 6.3 dB first, against 1.9 and -0.1 for a continuation, and a note is joined to the one before it only when neither shows. That check took the share of written notes that are real from 74.7% to 88.1% for 2.4 points of notes found; its two thresholds were chosen on half of the pieces, so part of that gain is in-sample (the held-out halves gave 13 and 15 points). What remains among the extra notes is mostly overtones an octave or a twelfth above a real note.
 
-## A model that names the instrument
+</details>
+
+<details>
+<summary>Separating piano and strings with YourMT3+</summary>
 
 The built-in detector writes notes without saying what played them, which is why a piano swamps the violin parts. [YourMT3+](https://github.com/mimbres/YourMT3) (Chang et al., 2024; Apache-2.0, open weights) is a transcription model trained across many instrumentations that writes one track per instrument, and `scripts/run_yourmt3.py` runs it so that `scripts/duet.py --notes-from` can take its strings track as the notes to divide between the two players, carrying everything else along as an accompaniment part.
 
@@ -43,7 +95,10 @@ The model listens in windows of about two seconds, and a note that crosses the e
 
 The model's code and checkpoint are not part of this repository: they go under `tools/yourmt3/`, with their own environment in `.venv_mt3`.
 
-## Six recordings it had never heard
+</details>
+
+<details>
+<summary>Six recordings compared with published scores</summary>
 
 The benchmark above is studio audio that the instrument-aware model was trained on, so the fairer test is recordings from outside any training set, checked against scores that are already machine-readable (the music21 corpus and the Mutopia Project), with no page reading involved. `scripts/eval_ensemble.py` lines the score up with the recording, finds the transposition if the edition or the tuning differs, and counts.
 
@@ -79,7 +134,10 @@ The score is laid over the stretch of the recording where something is heard, fr
 
 Lining the score up by individual notes instead of by harmony cut the typical timing error on the benchmark from 47 ms to 27 ms, and slow movements needed the score stretched to the recording's length first, since the alignment cannot bend the tempo by more than a factor of two.
 
-## Eighteen more, with nothing retuned
+</details>
+
+<details>
+<summary>A further 18 recordings with the settings held fixed</summary>
 
 The rules above were shaped on about a dozen recordings, so what matters is whether the numbers hold on pieces nothing was fitted to. Eighteen more were added, **104 minutes of music and about 56,000 printed notes**, each a commercial recording fetched from YouTube and checked against an edition from the Mutopia Project, with every setting left as it stood. Seven are movements for violin and piano and are in the next section; these are the other eleven.
 
@@ -105,7 +163,10 @@ Canons remain the case where the players cannot be told apart. The rule that sep
 
 Two things about answer keys came out of this batch. A recording of a whole work is checked against the files of its movements joined end to end, and how long each movement lasts relative to the first is fitted to the recording (`scripts/join_scores.py`, which leaves the result in `joined.json` for `scripts/score_metre.py`); that fit was flat until it was done at the recording's pitch, because the Telemann files sound an octave below the playing. And one recording was of the wrong piece: an upload titled as the second canonic sonata was another sonata of the set, which showed as a best pitch match of 84% at a transposition of eleven semitones, where the right recording gave 100% at an octave. A pitch match well short of that, at an interval no edition would be transposed by, now reads as "wrong piece" before any number is believed.
 
-## Violin sonatas: who plays what
+</details>
+
+<details>
+<summary>Violin sonatas and the problem of assigning hands</summary>
 
 A violin sonata asks two questions at once: is each note heard, and is it given to the right instrument and, for the piano, the right hand? Seven movements were scored against published scores from the Mutopia Project, whose files keep the violin, the right hand and the left hand as separate parts (`scripts/join_scores.py` builds the answer key, `scripts/eval_parts.py` scores it). The recordings are commercial ones fetched from YouTube: Perlman and Barenboim, Hahn and Zhu, Perlman and Ashkenazy, Laredo and Gould.
 
@@ -143,7 +204,10 @@ A third check on answer keys came out of Smoke Gets in Your Eyes, whose key, rea
 
 In the written score the piano part is divided between the hands by a split that follows the widest gap between the notes sounding together, lets each hand span about a ninth, and moves only when that pays (`split_hands` in `scripts/duet.py`). Against the right- and left-hand staves it placed 88.9% of piano notes in the right hand against 87.2% for a fixed split at middle C, better on five movements and worse on two.
 
-## Beats and bar lines
+</details>
+
+<details>
+<summary>How closely the beat trackers follow a performance</summary>
 
 Writing a recording as sheet music means finding where every beat falls, however much the tempo moves, and where each bar begins; the notes are then placed between the beats around them. The scores above give the true beat times of six recordings, so both beat finders were checked against them, in the score's own meter. "In step" is the share of the piece where the found beats keep matching the true ones, at the notated beat or at twice or half its rate.
 
@@ -158,7 +222,10 @@ Writing a recording as sheet music means finding where every beat falls, however
 
 [Beat This!](https://github.com/CPJKU/beat_this) (Foscarin, Schlüter and Widmer, 2024; MIT) is a beat and bar tracker trained across many styles; `scripts/run_beats.py` runs it from `tools/beat_this/` in the instrument-aware model's environment. It settles the piano pieces, meter included, and fails where the old finder fails: slow, freely played strings. Neither is reliable enough yet to put bar lines into every score unattended, so the scores written here are drafts whose bar lines need checking wherever the music is slow or free.
 
-## A score to play from
+</details>
+
+<details>
+<summary>From detected pitches to readable parts</summary>
 
 `scripts/duet.py` writes two files: `score.musicxml`, meant to be read and played, and `duet.musicxml`, the same engraving with the doubted notes coloured. `scripts/ensemble.py` does the same for any mix of strings and piano the instrument-aware model heard, with a staff for each string player and two for the piano: a violin sonata comes out as violin, right hand and left hand, a piano piece as two staves, a quartet as four. How many string players there are is best said with `--strings`; the guess from how many bowed notes sound together separates one violin (two notes at once for 1 to 19% of the time in seven sonata movements) from two (41%) and from a quartet, and is wrong on a reverberant recording of two violins, whose notes ring on over each other. What separates a playable score from a list of notes is decided by stated rules (`scripts/score.py`), each checked where an answer exists.
 
@@ -174,7 +241,10 @@ Which note values a bar needs, and whether the beat divides in two or in three, 
 
 Within a part for one melodic instrument a note ends where the next begins and two notes are a double stop only if they start together, a gap shorter than half a beat is not a rest, every part runs to the last bar, and a handful of stray notes on another instrument's track is not given staves. Key signatures are chosen per section: a change must save four seconds of out-of-key music. On six pieces with known keys that found every main key, the minor variation in a set of variations and all three stretches in a remote key in Smoke Gets in Your Eyes; it also marks tonal areas inside sonata movements that an editor would leave to accidentals (`--key-change-sec` raises the bar). Notes are spelled in their key and an accidental is printed only where the signature and the bar so far do not already say it, which took one song's violin parts from an accidental on a quarter of the notes to one on fewer than two in a hundred.
 
-## Is the written rhythm right?
+</details>
+
+<details>
+<summary>Where written rhythms differ from the printed score</summary>
 
 The checks above ask whether a note is heard, at the right moment in seconds. A page is right only if the note also stands in the right place in its bar with the right value, so the written rhythm is now checked against the printed scores too (`scripts/eval_rhythm.py`; `scripts/score_metre.py` records where the bars and beats of each answer key are). The transcription is laid out exactly as it would be engraved, and every written note that is a note of the score is compared in three ways: its distance to the next note of its part, which asks nothing of the bar lines; its place in the bar; and its note value. A score written in halved or doubled values is not counted wrong for that.
 
@@ -235,7 +305,10 @@ What is still unsolved is therefore narrower than "bar lines": which level of th
 
 In making the answer keys one more thing had to be put right: the rag's key begins with an upbeat of an eighth, without which every note of it counted as half a beat off.
 
-## Where it falls short
+</details>
+
+<details>
+<summary>Part crossings, stereo placement and other sources of error</summary>
 
 Telling the two players apart is the weak point, and what helps depends on the recording. In mono, nothing in the pitches says which violin is playing when one of them plays alone: on a piece with a full score to check against, the two violins' solo passages sat in practically the same range, and the best possible pitch cut-off placed 57% of those notes correctly. A stereo recording can carry the answer in where each player sits. When the notes of a recording are spread widely between left and right, the parts are divided by side instead, which on that piece (two violins about 7 dB apart, with piano) placed 83% of violin notes in the right part against 62% for pitch movement; mixing the two kinds of evidence did worse than position alone, because the piano's notes pull the pitch-based logic around. The spread that triggers this was set from three recordings and `--no-stereo` turns it off. For mono recordings a `--solo` hint for passages you know are one player, and a `--roles` mode that divides the music into a sustained line and a moving line, are the workarounds; the roles mode suits pieces where each player keeps a role for a whole phrase and scored worse than the plain split on the piece above, where the pattern changes almost every bar. A relative version was tried and dropped: each part remembered the typical length of its recent notes, so that a note went to the part whose recent notes it resembled and roles could change only after a rest. It moved the right-player share on the two-violin benchmark from 85.0% to 85.7%, lowered it from 74.6% to 72.0% on the piece with piano when split by pitch alone, and did not make the roles on the mono duet any steadier.
 
@@ -254,46 +327,24 @@ Chords inside a single part are kept when the notes are held together, but the b
 
 The pop path has no ground truth behind it yet. Sung melodies and bass lines come out as single lines with a confidence score per note; spoken or rapped passages are flagged as unclear and drawn with x noteheads, since their pitches are guesses. Off-scale notes are moved a semitone onto the song's scale unless `--no-autotune` is given. Chord roots are stable from bar to bar, while major versus minor is not reliable.
 
-## Running it
+</details>
 
-Python 3.10 and a GPU with about 8 GB of memory are enough. The separation models download themselves on first use and take a few gigabytes. Fetching a recording from YouTube with yt-dlp now also needs a JavaScript runtime (Node.js or Deno) and the `yt-dlp-ejs` package, run as `yt-dlp --js-runtimes node -x --audio-format wav <url>`; without them YouTube refuses the download.
+<details>
+<summary>Using tone color to flag uncertain notes</summary>
 
-```bash
-python3 -m venv .venv && . .venv/bin/activate
-pip install -r requirements.txt
-```
+The duet tool also asks a question that does not depend on pitch movement: which violin does this note sound like? It learns each instrument's tone from the passages where both play at once, with no labels, and compares that opinion with the split. On the benchmark the split is right for 90% of notes where the two opinions agree and 71% where they disagree, so disagreements are coloured red in the MusicXML as the places to check by ear first. Using tone to overrule the split, rather than to flag it, did not help: 88.6% against 88.8% without it (`scripts/tone_experiment.py`).
 
-For a pop song, starting from an audio file you have the right to use:
+</details>
 
-```bash
-scripts/run_pop.sh path/to/song.wav my_song
-```
-
-This writes `out/my_song/` with the stems, a tempo-aligned MIDI file, a MusicXML score (lead, backing vocals, bass), a chord chart and a report. For two violins:
-
-```bash
-python -I scripts/duet.py path/to/duet.wav out/my_duet
-python -I scripts/duet.py path/to/duet.wav out/my_duet --solo 0-13:2   # the second violin alone in the first 13 s
-python -I scripts/duet.py path/to/duet.wav out/my_duet --roles         # sustained line / moving line
-```
-
-For a violin sonata, a piano piece or a quartet, with the instrument-aware model's notes and, if you have tapped along (`scripts/tap_along.html`), your taps:
-
-```bash
-.venv_mt3/bin/python scripts/run_yourmt3.py path/to/sonata.wav out/my_sonata/model.mid
-python -I scripts/ensemble.py path/to/sonata.wav out/my_sonata/model.mid out/my_sonata --strings 1 --beats taps.json
-scripts/render_score.sh out/my_sonata/score.musicxml                   # a PDF, with MuseScore
-```
-
-## Checking by ear
-
-Every run writes `check_*.wav` files with the recording in the left ear and the transcription, played as plain tones, in the right. For duets `check_parts.wav` puts one part in each ear, which is the quickest way to hear where the split goes wrong.
-
-## Checking against a score
+<details>
+<summary>Comparing a transcription with a reference score</summary>
 
 `scripts/eval_urmp.py` reproduces the table above (the `merge_held` variant is the default pipeline) from a local copy of the URMP pieces that contain two violins, and reports the same figures broken down by note length, loudness and interval, which is how each setting was chosen. `scripts/eval_score.py` compares a transcription with sheet music in MusicXML or MIDI by stretching the score onto the recording's timing, and with `--partial` it accepts a score that covers only part of the recording. On four benchmark pieces its alignment puts 90% of notes within 150 ms of the annotated onset (median 49 ms), and its found-rate came out 2 to 7 points below the annotation-based figure on three of them and about 20 below on the fourth, so read its numbers as a lower bound.
 
-## Turning sheet music into a dataset
+</details>
+
+<details>
+<summary>Building a reference from scanned sheet music</summary>
 
 When a score exists, it is a better reference than any annotation made by ear, so there is a path from page images to a table of notes. `scripts/build_score_dataset.sh` takes a PDF or a folder of page images, reads the pages several at a time with the [oemer](https://github.com/BreezeWhite/oemer) score reader, joins the pages into one score with a named part per staff, and, given a recording, places every note on that recording's clock.
 
@@ -307,11 +358,10 @@ Key signatures are put right while the pages are joined, by the rules a player r
 
 Rhythm is repaired the same way. The reader often misjudges a note's length, and every note after it in that staff's bar is then displaced, so that notes appear beyond the barline (a 4/4 bar read as 4½ or 5 beats). A staff's bar whose notes run past the barline is stretched to fit. A cleverer rule was tried first, choosing the single length correction (a dot added or lost, a value halved or doubled, a triplet) that lines the bar up with the other staves of the same bar where those add up; on the notes it moved, the recording agreed less often than with the plain stretch (44% against 46% found by the instrument-aware model). On Smoke Gets in Your Eyes, the fifteen-page test score, the stretch touched 90 staff-bars, raised the share of bars that add up from 61% to 86%, and raised the instrument-aware model's measured recall and precision there from 60.7% and 63.1% to 65.4% and 68.1%, with the chance level unchanged: the transcription had been better than the old answer key could show. `--no-rhythm-repair` keeps the reader's rhythms, and each stretched bar is listed in `score_meta.json`.
 
-## A second opinion on who is playing
+</details>
 
-The duet tool also asks a question that does not depend on pitch movement: which violin does this note sound like? It learns each instrument's tone from the passages where both play at once, with no labels, and compares that opinion with the split. On the benchmark the split is right for 90% of notes where the two opinions agree and 71% where they disagree, so disagreements are coloured red in the MusicXML as the places to check by ear first. Using tone to overrule the split, rather than to flag it, did not help: 88.6% against 88.8% without it (`scripts/tone_experiment.py`).
-
-## What is in here
+<details>
+<summary>Script directory and experimental models</summary>
 
 - `scripts/amt.py` holds the shared pieces: pitch tracking and note cutting for single lines, the multi-note detector, beat grid, chords, drums, MIDI and MusicXML export.
 - `scripts/pop.py` and `scripts/run_pop.sh` are the pop path.
@@ -331,3 +381,5 @@ The duet tool also asks a question that does not depend on pitch movement: which
 - `scripts/plot_line.py` and `scripts/probe_stereo.py` are small diagnostics.
 
 No audio, stems, scores or transcriptions of commercial recordings are included.
+
+</details>
